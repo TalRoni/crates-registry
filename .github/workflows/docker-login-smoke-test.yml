@@ -1,0 +1,22 @@
+name: TEMP Docker Hub Login Smoke Test
+
+# TEMPORARY workflow - used to verify DOCKERHUB_USER / DOCKERHUB_TOKEN secrets
+# are valid and correctly wired before trusting docker-publish.yml.
+# Remove this file once the smoke test has passed.
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  login-logout:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log out of Docker Hub
+        if: always()
+        run: docker logout
