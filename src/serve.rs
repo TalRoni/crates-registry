@@ -319,16 +319,18 @@ to this registry &mdash; protect it accordingly.
 <pre>{token}</pre>
 
 <h2>Cargo configuration</h2>
-<p>Add the registry and token to your Cargo config to run <code>cargo publish</code> against it.
-Cargo sends the token verbatim in the <code>Authorization</code> header, so the
-<code>Bearer </code> prefix below must be part of the stored token value.</p>
+<p>First, register this registry's index with Cargo (there's no <code>cargo</code> command for
+this step, so add it by hand to <code>~/.cargo/config.toml</code>):</p>
 <pre># ~/.cargo/config.toml
 [registries.crates-registry]
-index = "http://{addr}/git/index"
+index = "http://{addr}/git/index"</pre>
 
-# ~/.cargo/credentials.toml
-[registries.crates-registry]
-token = "Bearer {token}"</pre>
+<p>Then store the token by running:</p>
+<pre>cargo login --registry crates-registry</pre>
+<p>and pasting the token above (including the <code>Bearer </code> prefix &mdash; Cargo sends it
+verbatim in the <code>Authorization</code> header) when prompted. This lets Cargo write
+<code>~/.cargo/credentials.toml</code> itself with the correct permissions, instead of you
+hand-editing that file.</p>
 
 <p>Then publish with:</p>
 <pre>cargo publish --registry crates-registry</pre>
