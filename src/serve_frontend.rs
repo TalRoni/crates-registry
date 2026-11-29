@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use glob::glob;
@@ -13,6 +15,7 @@ use warp::path::Tail;
 use warp::reply::Response;
 use warp::Filter;
 
+use crate::auth::with_auth;
 use crate::serve::ServerError;
 use crate::unpack;
 
@@ -98,6 +101,7 @@ fn available_versions(root: &Path) -> Result<Versions> {
 
 fn frontend_api(
     root: &Path,
+    token: Arc<String>,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
     let path_for_platforms = root.to_path_buf();
     let available_platforms = warp::path("api")
@@ -126,9 +130,17 @@ fn frontend_api(
             }
         });
     let path_for_loading = root.to_path_buf();
+    // `/api/load-pack-file` unpacks an uploaded tar archive directly into
+    // the registry root, so it's gated behind the same shared bearer
+    // token as `/api/v1/crates/new`.
+    //
+    // TODO: this handler still has no request-size limit and runs the
+    // (potentially large, blocking) unpack on the async executor without
+    // offloading it (e.g. via `spawn_blocking`); see PR #26 review notes.
     let load_pack_file = warp::path("api")
         .and(warp::path("load-pack-file"))
         .and(warp::put())
+        .and(with_auth(token))
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("Content-Type"))
         .and_then(move |data: Bytes, content_type: Option<String>| {
@@ -162,6 +174,7 @@ fn frontend_api(
 
 pub fn serve_frontend(
     root: &Path,
+    token: Arc<String>,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
     let home_page = warp::path::end()
         .and(warp::get())
@@ -181,6 +194,6 @@ pub fn serve_frontend(
                 .map(|f| Response::new(Body::from(f.contents())))
         });
 
-    let api = frontend_api(&root);
+    let api = frontend_api(&root, token);
     home_page.or(api).or(static_files)
 }

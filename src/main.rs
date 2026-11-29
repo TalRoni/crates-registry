@@ -31,10 +31,15 @@ async fn main() -> Result<()> {
     set_global_subscriber(subscriber).context("failed to set tracing subscriber")?;
     match cli.command {
         Commands::Serve(serve_args) => {
+            let token_file = serve_args
+                .token_file
+                .clone()
+                .unwrap_or_else(|| serve_args.root_registry.join("token.txt"));
             serve(
                 &serve_args.root_registry,
                 serve_args.binding_addr,
                 serve_args.server_addr,
+                &token_file,
             )
             .await?
         }

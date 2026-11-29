@@ -190,6 +190,7 @@ dependencies = [
  "indicatif",
  "itertools",
  "log",
+ "rand",
  "reqwest",
  "serde",
  "serde_json",

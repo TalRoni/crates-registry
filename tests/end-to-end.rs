@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tokio::spawn;
 use tokio::task::JoinHandle;
 
-use crates_registry::serve;
+use crates_registry::{load_or_generate_token, serve};
 
 const REGISTRY: &str = "e2e-test-registry";
 
@@ -70,7 +70,7 @@ where
 }
 
 /// Set up the cargo home directory to use.
-fn setup_cargo_home(root: &Path, registry_locator: Locator) -> Result<PathBuf> {
+fn setup_cargo_home(root: &Path, registry_locator: Locator, token: &str) -> Result<PathBuf> {
     let home = root.join(".cargo");
     create_dir(&home).context("failed to create cargo home directory")?;
     let config = home.join("config.toml");
@@ -80,12 +80,13 @@ fn setup_cargo_home(root: &Path, registry_locator: Locator) -> Result<PathBuf> {
                 r#"
 [registries.{registry}]
 index = "{path}"
-token = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+token = "Bearer {token}"
 "#,
                 registry = REGISTRY,
                 path = Url::from_file_path(path)
                     .map_err(|_| anyhow!("Can't convert path to url"))?
                     .to_string(),
+                token = token,
             )
         }
         Locator::Socket(addr) => {
@@ -93,10 +94,11 @@ token = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
                 r#"
 [registries.{registry}]
 index = "http://{addr}/git/index"
-token = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+token = "Bearer {token}"
 "#,
                 registry = REGISTRY,
                 addr = addr,
+                token = token,
             )
         }
     };
@@ -157,30 +159,40 @@ where
 }
 
 /// Serve our registry.
-async fn serve_registry() -> (JoinHandle<()>, PathBuf, SocketAddr) {
+///
+/// Returns the registry's temp-dir guard (must be kept alive by the
+/// caller for the duration of the test — dropping it deletes the
+/// directory on disk, which previously happened immediately on return
+/// here since the `TempDir` wasn't threaded through, silently causing
+/// the server to recreate an empty root/token file out from under the
+/// already-configured cargo client).
+async fn serve_registry() -> (JoinHandle<()>, tempfile::TempDir, SocketAddr, String) {
     let root = tempdir().unwrap();
     let path = root.path();
         let listener = get_listener_in_available_port().await;
         let addr = listener.local_addr().unwrap();
+        let token_file = path.join("token.txt");
+        let token = load_or_generate_token(&token_file).unwrap();
 
         let server = move || {
             let path = path.to_owned();
             let addr = addr.clone();
-            async move { serve(&path, listener, addr).await.unwrap() }
+            let token_file = token_file.clone();
+            async move { serve(&path, listener, addr, &token_file).await.unwrap() }
         };
         let handle = spawn(server());
 
-        (handle, path.to_owned(), addr)
+        (handle, root, addr, token)
 }
 
 /// Check that we can publish a crate.
 #[tokio::test]
 async fn publish() {
-    let (_handle, _reg_root, addr) = serve_registry().await;
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
 
     let src_root = tempdir().unwrap();
     let src_root = src_root.path();
-    let home = setup_cargo_home(src_root, Locator::Socket(addr)).unwrap();
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), &token).unwrap();
 
     let my_lib = src_root.join("my-lib");
     cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
@@ -199,12 +211,38 @@ async fn publish() {
 }
 
 #[tokio::test]
-async fn publish_and_consume_download_endpoint() {
-    let (_handle, _reg_root, addr) = serve_registry().await;
+async fn publish_without_token_is_forbidden() {
+    let (_handle, _reg_root, addr, _token) = serve_registry().await;
 
     let src_root = tempdir().unwrap();
     let src_root = src_root.path();
-    let home = setup_cargo_home(src_root, Locator::Socket(addr)).unwrap();
+    // Use an obviously wrong token so the server rejects the publish.
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), "not-the-real-token").unwrap();
+
+    let my_lib = src_root.join("my-lib");
+    cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
+        .await
+        .unwrap();
+
+    let result = cargo_publish(
+        &home,
+        [
+            "--manifest-path",
+            my_lib.join("Cargo.toml").to_str().unwrap(),
+        ],
+    )
+    .await;
+
+    assert!(result.is_err(), "publish with an invalid token should fail");
+}
+
+#[tokio::test]
+async fn publish_and_consume_download_endpoint() {
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+
+    let src_root = tempdir().unwrap();
+    let src_root = src_root.path();
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), &token).unwrap();
 
     let my_lib = src_root.join("my-lib");
     cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
@@ -242,10 +280,10 @@ async fn publish_and_consume_download_endpoint() {
 
 }
 
-async fn test_publish_and_consume(registry_locator: Locator) {
+async fn test_publish_and_consume(registry_locator: Locator, token: &str) {
     let src_root = tempdir().unwrap();
     let src_root = src_root.path();
-    let home = setup_cargo_home(src_root, registry_locator).unwrap();
+    let home = setup_cargo_home(src_root, registry_locator, token).unwrap();
 
     // Create a library crate, my-lib, and have it export a function, foo.
     let my_lib = src_root.join("my-lib");
@@ -290,13 +328,97 @@ async fn test_publish_and_consume(registry_locator: Locator) {
 /// Check that we can consume a published crate over HTTP.
 #[tokio::test]
 async fn get_http() {
-    let (_handle, _, addr) = serve_registry().await;
-    test_publish_and_consume(Locator::Socket(addr)).await
+    let (_handle, _root, addr, token) = serve_registry().await;
+    test_publish_and_consume(Locator::Socket(addr), &token).await
 }
 
 /// Check that we can consume a published crate through the file system.
 #[tokio::test]
 async fn get_filesystem() {
-    let (_handle, root, _) = serve_registry().await;
-    test_publish_and_consume(Locator::Path(root.join("index"))).await
+    let (_handle, root, _, token) = serve_registry().await;
+    test_publish_and_consume(Locator::Path(root.path().join("index")), &token).await
+}
+
+/// `GET /me` should render the live token page. Per maintainer decision
+/// this endpoint is intentionally unauthenticated (the whole server is
+/// expected to run behind a VPN / network-level access control instead),
+/// so a plain request without any `Authorization` header must succeed
+/// and the body must contain the current token.
+#[tokio::test]
+async fn me_endpoint_returns_current_token() {
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("http://{}/me", addr))
+        .send()
+        .await
+        .expect("failed to send request to /me");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("failed to read /me body");
+    assert!(
+        body.contains(&token),
+        "expected /me body to contain the current token"
+    );
+}
+
+/// A missing or malformed `Authorization` header must be rejected (403)
+/// on every protected (auth-gated) route: `/api/v1/crates/new` and
+/// `/api/load-pack-file`.
+#[tokio::test]
+async fn protected_routes_reject_missing_or_malformed_auth_header() {
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // No Authorization header at all.
+    let response = client
+        .put(format!("{}/api/v1/crates/new", base))
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Malformed header: missing the required "Bearer " scheme prefix.
+    let response = client
+        .put(format!("{}/api/v1/crates/new", base))
+        .header("Authorization", token.clone())
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Wrong scheme entirely.
+    let response = client
+        .put(format!("{}/api/v1/crates/new", base))
+        .header("Authorization", "Basic dXNlcjpwYXNz")
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Same checks against /api/load-pack-file, now that it's gated too.
+    let response = client
+        .put(format!("{}/api/load-pack-file", base))
+        .header("Content-Type", "application/x-tar")
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = client
+        .put(format!("{}/api/load-pack-file", base))
+        .header("Content-Type", "application/x-tar")
+        .header("Authorization", "Bearer not-the-real-token")
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
