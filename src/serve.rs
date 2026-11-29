@@ -303,11 +303,24 @@ fn me_page(server_addr: &SocketAddr, token: &str) -> String {
   .pre-wrap pre {{ margin: 0; }}
   .copy-btn {{
     position: absolute; top: .5rem; right: .5rem;
-    font-size: .75rem; padding: .25rem .6rem;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 2rem; height: 2rem; padding: 0;
     background: #fff; border: 1px solid #ccc; border-radius: 4px;
     cursor: pointer; color: #333;
   }}
   .copy-btn:hover {{ background: #f0f0f0; }}
+  .copy-btn:focus-visible {{ outline: 2px solid #4a90d9; outline-offset: 1px; }}
+  .copy-btn svg {{ width: 1rem; height: 1rem; display: block; }}
+  .copy-btn .icon-check {{ display: none; color: #1a7f37; }}
+  .copy-btn.copied .icon-copy {{ display: none; }}
+  .copy-btn.copied .icon-check {{ display: block; }}
+  .copy-btn .copied-label {{
+    position: absolute; top: 50%; right: calc(100% + .4rem); transform: translateY(-50%);
+    background: #1a7f37; color: #fff; font-size: .7rem; font-weight: 600;
+    padding: .2rem .5rem; border-radius: 4px; white-space: nowrap;
+    opacity: 0; pointer-events: none; transition: opacity .15s ease-in-out;
+  }}
+  .copy-btn.copied .copied-label {{ opacity: 1; }}
 </style>
 </head>
 <body>
@@ -327,7 +340,11 @@ to this registry &mdash; protect it accordingly.
 <h2>Your token</h2>
 <div class="pre-wrap">
 <pre>Bearer {token}</pre>
-<button class="copy-btn" onclick="copyToClipboard(this)">Copy</button>
+<button class="copy-btn" onclick="copyToClipboard(this)" aria-label="Copy to clipboard">
+  <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><rect x="3" y="3" width="12" height="12" rx="2"></rect></svg>
+  <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 12 9 18 20 6"></polyline></svg>
+  <span class="copied-label" aria-hidden="true">Copied!</span>
+</button>
 </div>
 
 <h2>Cargo configuration</h2>
@@ -337,13 +354,21 @@ this step, so add it by hand to <code>~/.cargo/config.toml</code>):</p>
 <pre># ~/.cargo/config.toml
 [registries.crates-registry]
 index = "http://{addr}/git/index"</pre>
-<button class="copy-btn" onclick="copyToClipboard(this)">Copy</button>
+<button class="copy-btn" onclick="copyToClipboard(this)" aria-label="Copy to clipboard">
+  <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><rect x="3" y="3" width="12" height="12" rx="2"></rect></svg>
+  <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 12 9 18 20 6"></polyline></svg>
+  <span class="copied-label" aria-hidden="true">Copied!</span>
+</button>
 </div>
 
 <p>Then store the token by running:</p>
 <div class="pre-wrap">
 <pre>cargo login --registry crates-registry</pre>
-<button class="copy-btn" onclick="copyToClipboard(this)">Copy</button>
+<button class="copy-btn" onclick="copyToClipboard(this)" aria-label="Copy to clipboard">
+  <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><rect x="3" y="3" width="12" height="12" rx="2"></rect></svg>
+  <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 12 9 18 20 6"></polyline></svg>
+  <span class="copied-label" aria-hidden="true">Copied!</span>
+</button>
 </div>
 <p>and pasting the value above when prompted. This lets Cargo write
 <code>~/.cargo/credentials.toml</code> itself with the correct permissions, instead of you
@@ -352,18 +377,25 @@ hand-editing that file.</p>
 <p>Then publish with:</p>
 <div class="pre-wrap">
 <pre>cargo publish --registry crates-registry</pre>
-<button class="copy-btn" onclick="copyToClipboard(this)">Copy</button>
+<button class="copy-btn" onclick="copyToClipboard(this)" aria-label="Copy to clipboard">
+  <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><rect x="3" y="3" width="12" height="12" rx="2"></rect></svg>
+  <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 12 9 18 20 6"></polyline></svg>
+  <span class="copied-label" aria-hidden="true">Copied!</span>
+</button>
 </div>
 
 <script>
 function copyToClipboard(button) {{
-  var pre = button.previousElementSibling;
+  var wrap = button.closest('.pre-wrap');
+  var pre = wrap ? wrap.querySelector('pre') : button.previousElementSibling;
   var text = pre.textContent;
   navigator.clipboard.writeText(text).then(function () {{
-    var original = button.textContent;
-    button.textContent = 'Copied!';
-    setTimeout(function () {{
-      button.textContent = original;
+    button.classList.add('copied');
+    button.setAttribute('aria-label', 'Copied to clipboard');
+    clearTimeout(button._copyResetTimer);
+    button._copyResetTimer = setTimeout(function () {{
+      button.classList.remove('copied');
+      button.setAttribute('aria-label', 'Copy to clipboard');
     }}, 1500);
   }});
 }}
