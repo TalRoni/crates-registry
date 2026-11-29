@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -21,6 +22,9 @@ use warp::fs::File;
 use warp::Rejection;
 use warp::reply::Response;
 use warp::trace::Info;
+use crate::auth::with_auth;
+use crate::auth::AuthError;
+use crate::auth::load_or_generate_token;
 use crate::index::handle_git;
 use crate::index::Index;
 use crate::publish::crate_file_name;
@@ -47,6 +51,12 @@ struct RegistryErrors {
 
 impl From<Error> for RegistryErrors {
     fn from(error: Error) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl From<&Error> for RegistryErrors {
+    fn from(error: &Error) -> Self {
         Self {
             errors: error
                 .chain()
@@ -105,7 +115,17 @@ where
 }
 
 /// Serve a registry at the given path on the given socket address.
-pub async fn serve(root: &Path, binding: impl Into<ServerBinding>, server_addr: SocketAddr) -> Result<()> {
+pub async fn serve(
+    root: &Path,
+    binding: impl Into<ServerBinding>,
+    server_addr: SocketAddr,
+    token_file: &Path,
+) -> Result<()> {
+    let token = Arc::new(
+        load_or_generate_token(token_file)
+            .with_context(|| format!("failed to load/generate auth token from {}", token_file.display()))?,
+    );
+
     let frontend = serve_frontend(root);
     let crates_folder = Arc::new(root.join("crates"));
     let index_folder = root.join("index");
@@ -119,6 +139,16 @@ pub async fn serve(root: &Path, binding: impl Into<ServerBinding>, server_addr: 
                 )
             })?,
     );
+
+    // `GET /me`: shows the shared auth token plus a cargo config snippet,
+    // so a user can `cargo login` against this registry. Rendered as a
+    // human-friendly HTML page (not JSON) since it's meant to be opened in
+    // a browser, and carries a prominent security warning given this is a
+    // single shared, non-revocable, VPN-trust token.
+    let me_token = token.clone();
+    let me = warp::path("me")
+        .and(warp::get())
+        .map(move || warp::reply::html(me_page(&server_addr, &me_token)));
 
     let path_for_git = index_folder.to_path_buf();
     // Serve git client requests to /git/index
@@ -199,6 +229,9 @@ pub async fn serve(root: &Path, binding: impl Into<ServerBinding>, server_addr: 
             path.parse::<Uri>().map(warp::redirect).unwrap()
         })
         .with(warp::trace::request());
+    // `/api/v1/crates/new` is the only mutating endpoint today, so it's
+    // the only one that requires the shared bearer token. Index fetches
+    // and crate downloads stay unauthenticated to keep reads frictionless.
     let publish = warp::path("api")
         .and(warp::path("v1"))
         .and(warp::path("crates"))
@@ -207,10 +240,11 @@ pub async fn serve(root: &Path, binding: impl Into<ServerBinding>, server_addr: 
             warp::put().or(warp::head()).unify()
         )
         .and(warp::path::end())
-        .and(warp::body::bytes())
+        .and(with_auth(token.clone()))
+        .and(warp::body::content_length_limit(20 * 1024 * 1024))
         // We cap total body size to 20 MiB to have some upper bound. At the
         // time of last check, crates.io employed a limit of 10 MiB.
-        .and(warp::body::content_length_limit(20 * 1024 * 1024))
+        .and(warp::body::bytes())
         .and_then(move |body| {
             let index = git_index.clone();
             let crates_folder = crates_folder.clone();
@@ -228,14 +262,16 @@ pub async fn serve(root: &Path, binding: impl Into<ServerBinding>, server_addr: 
     let dist_dir = warp::path::path("dist").and(warp::fs::dir(root.join("dist")));
     let rustup_dir = warp::path::path("rustup").and(warp::fs::dir(root.join("rustup")));
 
-    let routes = frontend
+    let routes = me
+        .or(frontend)
         .or(crates)
         .or(download)
         .or(publish)
         .or(dist_dir)
         .or(rustup_dir)
         // .or(sparse_index)
-        .or(index);
+        .or(index)
+        .recover(handle_rejection);
     // Despite the claim that this function "Returns [...] a Future that
     // can be executed on any runtime." not even the call itself can
     // happen outside of a tokio runtime. Boy.
@@ -245,6 +281,125 @@ pub async fn serve(root: &Path, binding: impl Into<ServerBinding>, server_addr: 
         .await;
 
     Ok(())
+}
+
+/// Render the `GET /me` HTML page: current token, a cargo config snippet
+/// and a mandatory security warning.
+fn me_page(server_addr: &SocketAddr, token: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>crates-registry &mdash; /me</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #222; }}
+  h1 {{ font-size: 1.4rem; }}
+  pre {{ background: #f5f5f5; border: 1px solid #ddd; border-radius: 6px; padding: 1rem; overflow-x: auto; }}
+  .warning {{ background: #fff3cd; border: 1px solid #ffdf7e; border-left: 6px solid #e6a700; border-radius: 6px; padding: 1rem 1.2rem; margin: 1.5rem 0; }}
+  .warning strong {{ display: block; margin-bottom: .4rem; }}
+  code {{ background: #f5f5f5; padding: .15rem .35rem; border-radius: 4px; }}
+</style>
+</head>
+<body>
+<h1>crates-registry authentication</h1>
+
+<div class="warning">
+<strong>&#9888;&#65039; Security Notice</strong>
+This registry uses a single shared token for authentication &mdash; it is <strong>not</strong> a secure,
+production-grade auth system (no per-user accounts, no revocation, no rate limiting, no TLS enforcement
+by itself). Anyone who obtains this token can publish crates to this registry.
+<br><br>
+We strongly recommend running this server only behind a VPN or other network-level access control,
+and never exposing it directly to the public internet. Treat this token as equivalent to SSH access
+to this registry &mdash; protect it accordingly.
+</div>
+
+<h2>Your token</h2>
+<pre>{token}</pre>
+
+<h2>Cargo configuration</h2>
+<p>Add the registry and token to your Cargo config to run <code>cargo publish</code> against it.
+Cargo sends the token verbatim in the <code>Authorization</code> header, so the
+<code>Bearer </code> prefix below must be part of the stored token value.</p>
+<pre># ~/.cargo/config.toml
+[registries.crates-registry]
+index = "http://{addr}/git/index"
+
+# ~/.cargo/credentials.toml
+[registries.crates-registry]
+token = "Bearer {token}"</pre>
+
+<p>Then publish with:</p>
+<pre>cargo publish --registry crates-registry</pre>
+</body>
+</html>
+"#,
+        token = token,
+        addr = server_addr,
+    )
+}
+
+/// Convert an unhandled rejection into the cargo-expected JSON error body
+/// `{"errors":[{"detail":"..."}]}`, instead of warp's default bare-status
+/// response (which previously surfaced as a generic, bodyless 500 for
+/// both auth failures and ordinary bad-input validation errors).
+async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
+    let (status, errors) = if let Some(AuthError(detail)) = err.find::<AuthError>() {
+        (
+            StatusCode::FORBIDDEN,
+            RegistryErrors {
+                errors: vec![RegistryError {
+                    detail: detail.clone(),
+                }],
+            },
+        )
+    } else if let Some(ServerError(error)) = err.find::<ServerError>() {
+        // Every current caller of `response()` only ever produces
+        // validation/parsing errors from client-supplied input, so we map
+        // these to 400 rather than letting them fall through as opaque
+        // 500s with no JSON body.
+        (StatusCode::BAD_REQUEST, RegistryErrors::from(error))
+    } else if err.is_not_found() {
+        (
+            StatusCode::NOT_FOUND,
+            RegistryErrors {
+                errors: vec![RegistryError {
+                    detail: "Not found".to_string(),
+                }],
+            },
+        )
+    } else if err.find::<warp::reject::PayloadTooLarge>().is_some() {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            RegistryErrors {
+                errors: vec![RegistryError {
+                    detail: "payload too large".to_string(),
+                }],
+            },
+        )
+    } else if err.find::<warp::reject::MethodNotAllowed>().is_some() {
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            RegistryErrors {
+                errors: vec![RegistryError {
+                    detail: "method not allowed".to_string(),
+                }],
+            },
+        )
+    } else {
+        tracing::error!("unhandled rejection: {:?}", err);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            RegistryErrors {
+                errors: vec![RegistryError {
+                    detail: "internal server error".to_string(),
+                }],
+            },
+        )
+    };
+
+    Ok(reply::with_status(reply::json(&errors), status))
 }
 
 #[cfg(test)]

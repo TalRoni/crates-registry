@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tokio::spawn;
 use tokio::task::JoinHandle;
 
-use crates_registry::serve;
+use crates_registry::{load_or_generate_token, serve};
 
 const REGISTRY: &str = "e2e-test-registry";
 
@@ -70,7 +70,7 @@ where
 }
 
 /// Set up the cargo home directory to use.
-fn setup_cargo_home(root: &Path, registry_locator: Locator) -> Result<PathBuf> {
+fn setup_cargo_home(root: &Path, registry_locator: Locator, token: &str) -> Result<PathBuf> {
     let home = root.join(".cargo");
     create_dir(&home).context("failed to create cargo home directory")?;
     let config = home.join("config.toml");
@@ -80,12 +80,13 @@ fn setup_cargo_home(root: &Path, registry_locator: Locator) -> Result<PathBuf> {
                 r#"
 [registries.{registry}]
 index = "{path}"
-token = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+token = "Bearer {token}"
 "#,
                 registry = REGISTRY,
                 path = Url::from_file_path(path)
                     .map_err(|_| anyhow!("Can't convert path to url"))?
                     .to_string(),
+                token = token,
             )
         }
         Locator::Socket(addr) => {
@@ -93,10 +94,11 @@ token = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
                 r#"
 [registries.{registry}]
 index = "http://{addr}/git/index"
-token = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+token = "Bearer {token}"
 "#,
                 registry = REGISTRY,
                 addr = addr,
+                token = token,
             )
         }
     };
@@ -162,32 +164,35 @@ where
 /// caller for the duration of the test — dropping it deletes the
 /// directory on disk, which previously happened immediately on return
 /// here since the `TempDir` wasn't threaded through, silently causing
-/// the server to recreate an empty root out from under the
+/// the server to recreate an empty root/token file out from under the
 /// already-configured cargo client).
-async fn serve_registry() -> (JoinHandle<()>, tempfile::TempDir, SocketAddr) {
+async fn serve_registry() -> (JoinHandle<()>, tempfile::TempDir, SocketAddr, String) {
     let root = tempdir().unwrap();
     let path = root.path();
         let listener = get_listener_in_available_port().await;
         let addr = listener.local_addr().unwrap();
+        let token_file = path.join("token.txt");
+        let token = load_or_generate_token(&token_file).unwrap();
 
         let server = move || {
             let path = path.to_owned();
             let addr = addr.clone();
-            async move { serve(&path, listener, addr).await.unwrap() }
+            let token_file = token_file.clone();
+            async move { serve(&path, listener, addr, &token_file).await.unwrap() }
         };
         let handle = spawn(server());
 
-        (handle, root, addr)
+        (handle, root, addr, token)
 }
 
 /// Check that we can publish a crate.
 #[tokio::test]
 async fn publish() {
-    let (_handle, _reg_root, addr) = serve_registry().await;
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
 
     let src_root = tempdir().unwrap();
     let src_root = src_root.path();
-    let home = setup_cargo_home(src_root, Locator::Socket(addr)).unwrap();
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), &token).unwrap();
 
     let my_lib = src_root.join("my-lib");
     cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
@@ -206,12 +211,38 @@ async fn publish() {
 }
 
 #[tokio::test]
-async fn publish_and_consume_download_endpoint() {
-    let (_handle, _reg_root, addr) = serve_registry().await;
+async fn publish_without_token_is_forbidden() {
+    let (_handle, _reg_root, addr, _token) = serve_registry().await;
 
     let src_root = tempdir().unwrap();
     let src_root = src_root.path();
-    let home = setup_cargo_home(src_root, Locator::Socket(addr)).unwrap();
+    // Use an obviously wrong token so the server rejects the publish.
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), "not-the-real-token").unwrap();
+
+    let my_lib = src_root.join("my-lib");
+    cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
+        .await
+        .unwrap();
+
+    let result = cargo_publish(
+        &home,
+        [
+            "--manifest-path",
+            my_lib.join("Cargo.toml").to_str().unwrap(),
+        ],
+    )
+    .await;
+
+    assert!(result.is_err(), "publish with an invalid token should fail");
+}
+
+#[tokio::test]
+async fn publish_and_consume_download_endpoint() {
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+
+    let src_root = tempdir().unwrap();
+    let src_root = src_root.path();
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), &token).unwrap();
 
     let my_lib = src_root.join("my-lib");
     cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
@@ -249,10 +280,10 @@ async fn publish_and_consume_download_endpoint() {
 
 }
 
-async fn test_publish_and_consume(registry_locator: Locator) {
+async fn test_publish_and_consume(registry_locator: Locator, token: &str) {
     let src_root = tempdir().unwrap();
     let src_root = src_root.path();
-    let home = setup_cargo_home(src_root, registry_locator).unwrap();
+    let home = setup_cargo_home(src_root, registry_locator, token).unwrap();
 
     // Create a library crate, my-lib, and have it export a function, foo.
     let my_lib = src_root.join("my-lib");
@@ -297,13 +328,13 @@ async fn test_publish_and_consume(registry_locator: Locator) {
 /// Check that we can consume a published crate over HTTP.
 #[tokio::test]
 async fn get_http() {
-    let (_handle, _root, addr) = serve_registry().await;
-    test_publish_and_consume(Locator::Socket(addr)).await
+    let (_handle, _root, addr, token) = serve_registry().await;
+    test_publish_and_consume(Locator::Socket(addr), &token).await
 }
 
 /// Check that we can consume a published crate through the file system.
 #[tokio::test]
 async fn get_filesystem() {
-    let (_handle, root, _) = serve_registry().await;
-    test_publish_and_consume(Locator::Path(root.path().join("index"))).await
+    let (_handle, root, _, token) = serve_registry().await;
+    test_publish_and_consume(Locator::Path(root.path().join("index")), &token).await
 }

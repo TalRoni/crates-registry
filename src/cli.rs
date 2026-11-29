@@ -72,4 +72,12 @@ pub struct ServeArgs {
     /// The address of the server. By default the address is the local address: 127.0.0.1:5000
     #[arg(short, long, value_parser = SocketAddr::from_str, default_value_t = SocketAddr::from(([127, 0, 0, 1], 5000)))]
     pub server_addr: SocketAddr,
+    /// Path to the file holding the shared bearer auth token.
+    ///
+    /// If the file does not exist, a new random token is generated and
+    /// written there (so it survives restarts). Defaults to
+    /// `<root_registry>/token.txt`. Can be overridden at runtime without a
+    /// file via the `REGISTRY_TOKEN` environment variable.
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
 }
