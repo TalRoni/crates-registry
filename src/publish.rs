@@ -179,6 +179,37 @@ pub fn crate_file_name(name: &str, version: &str) -> String {
     format!("{}-{}.crate", name, version)
 }
 
+/// Check whether `name` is a valid crate name that is safe to use for
+/// constructing file system paths.
+///
+/// This restricts crate names to a known-safe charset (ASCII
+/// alphanumerics, `-`, and `_`) and rejects empty strings. In
+/// particular, this rejects any path separators (`/`, `\`) as well as
+/// `.` (and so also `..`), preventing path traversal attacks via a
+/// crafted crate name (see issue #27).
+fn is_valid_crate_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Check whether `version` is a valid crate version that is safe to use
+/// for constructing file system paths.
+///
+/// This restricts crate versions to a known-safe charset (ASCII
+/// alphanumerics, `-`, `_`, `.`, and `+`, which covers valid semver
+/// strings including pre-release/build metadata) while still rejecting
+/// path separators (`/`, `\`) and any `..` path traversal sequence (see
+/// issue #27).
+fn is_valid_crate_version(version: &str) -> bool {
+    !version.is_empty()
+        && !version.contains("..")
+        && version.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+')
+        })
+}
+
 /// Extract and parse a `u32` value from a `Bytes` object.
 fn parse_u32(bytes: &mut Bytes) -> Result<u32> {
     ensure!(bytes.len() >= size_of::<u32>(), "not enough data for u32");
@@ -247,11 +278,19 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
     let crate_name = metadata.name.clone();
     let crate_vers = metadata.vers.clone();
 
-    // TODO: Strictly speaking we should have more checks in place here.
-    ensure!(!crate_name.is_empty(), "crate name cannot be empty");
+    // Validate both the crate name and version before they are used to
+    // construct any file system paths below. Without this, a crafted
+    // name or version (e.g. containing `../`) could be used to write or
+    // read files outside the intended crates directory (see issue #27).
     ensure!(
-        crate_name.is_ascii(),
-        "crate name contains non-ASCII characters"
+        is_valid_crate_name(&crate_name),
+        "crate name '{}' is invalid: only ASCII alphanumeric characters, '-', and '_' are allowed",
+        crate_name
+    );
+    ensure!(
+        is_valid_crate_version(&crate_vers),
+        "crate version '{}' is invalid: only ASCII alphanumeric characters, '-', '_', '.', and '+' are allowed",
+        crate_vers
     );
 
     let crate_meta_dir = index.root().join(crate_path(&crate_name));
@@ -353,5 +392,41 @@ mod tests {
         assert_eq!(&crate_path("abc"), Path::new("3/a"));
         assert_eq!(&crate_path("abcd"), Path::new("ab/cd"));
         assert_eq!(&crate_path("ydasdayusiy"), Path::new("yd/as"));
+    }
+
+    #[test]
+    fn crate_name_rejects_path_traversal() {
+        assert!(!is_valid_crate_name("../../etc/passwd"));
+        assert!(!is_valid_crate_name("foo/../bar"));
+        assert!(!is_valid_crate_name("foo/bar"));
+        assert!(!is_valid_crate_name("foo\\bar"));
+        assert!(!is_valid_crate_name(".."));
+        assert!(!is_valid_crate_name("."));
+        assert!(!is_valid_crate_name(""));
+    }
+
+    #[test]
+    fn crate_name_accepts_valid_names() {
+        assert!(is_valid_crate_name("foo"));
+        assert!(is_valid_crate_name("foo-bar"));
+        assert!(is_valid_crate_name("foo_bar"));
+        assert!(is_valid_crate_name("Foo123"));
+    }
+
+    #[test]
+    fn crate_version_rejects_path_traversal() {
+        assert!(!is_valid_crate_version("../../etc/passwd"));
+        assert!(!is_valid_crate_version("1.0.0/../../etc"));
+        assert!(!is_valid_crate_version("1.0.0/evil"));
+        assert!(!is_valid_crate_version("1.0.0\\evil"));
+        assert!(!is_valid_crate_version(".."));
+        assert!(!is_valid_crate_version(""));
+    }
+
+    #[test]
+    fn crate_version_accepts_valid_versions() {
+        assert!(is_valid_crate_version("1.0.0"));
+        assert!(is_valid_crate_version("1.0.0-alpha.1"));
+        assert!(is_valid_crate_version("1.0.0+build.123"));
     }
 }
