@@ -97,5 +97,32 @@ You can also publish crates using the `cargo publish` command.
 ## Releasing / CD
 Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which builds the Docker image and publishes it to Docker Hub tagged with both the version (without the leading `v`) and `latest`.
 
+## Security / Deployment
+
+**⚠️ This server has no authentication on most endpoints and must never be exposed directly to an untrusted network.**
+
+Crates Registry uses a single shared bearer token, checked only on the
+handful of endpoints that mutate the registry (currently
+`PUT /api/v1/crates/new` for publishing and `PUT /api/load-pack-file`
+for loading a packed rust installation). Every other endpoint —
+including index/crate reads, rustup downloads, the web UI, and
+**`GET /me`, which displays the current shared token in plaintext** —
+has **no authentication at all**.
+
+There is no concept of per-user accounts, token revocation, rate
+limiting, or audit logging. Anyone who can reach the server over the
+network can:
+* read the live auth token from `GET /me`,
+* browse/download every crate and rustup artifact,
+* and, armed with that token, publish crates or overwrite the
+  registry's contents via the pack-loading endpoint.
+
+Because of this, **you must run this server behind a VPN or other
+network-level access control** (e.g. a private network, SSH tunnel,
+or a reverse proxy that itself enforces authentication/IP
+allow-listing). Treat reachability of the server the same way you'd
+treat SSH access to the machine hosting it — do not place it directly
+on the public internet or any network shared with untrusted parties.
+
 ## License
 Licensed under the terms of the GNU GENERAL PUBLIC LICENSE Version 3 and the Apache License (Version 2.0)
