@@ -157,7 +157,14 @@ where
 }
 
 /// Serve our registry.
-async fn serve_registry() -> (JoinHandle<()>, PathBuf, SocketAddr) {
+///
+/// Returns the registry's temp-dir guard (must be kept alive by the
+/// caller for the duration of the test — dropping it deletes the
+/// directory on disk, which previously happened immediately on return
+/// here since the `TempDir` wasn't threaded through, silently causing
+/// the server to recreate an empty root out from under the
+/// already-configured cargo client).
+async fn serve_registry() -> (JoinHandle<()>, tempfile::TempDir, SocketAddr) {
     let root = tempdir().unwrap();
     let path = root.path();
         let listener = get_listener_in_available_port().await;
@@ -170,7 +177,7 @@ async fn serve_registry() -> (JoinHandle<()>, PathBuf, SocketAddr) {
         };
         let handle = spawn(server());
 
-        (handle, path.to_owned(), addr)
+        (handle, root, addr)
 }
 
 /// Check that we can publish a crate.
@@ -290,7 +297,7 @@ async fn test_publish_and_consume(registry_locator: Locator) {
 /// Check that we can consume a published crate over HTTP.
 #[tokio::test]
 async fn get_http() {
-    let (_handle, _, addr) = serve_registry().await;
+    let (_handle, _root, addr) = serve_registry().await;
     test_publish_and_consume(Locator::Socket(addr)).await
 }
 
@@ -298,5 +305,5 @@ async fn get_http() {
 #[tokio::test]
 async fn get_filesystem() {
     let (_handle, root, _) = serve_registry().await;
-    test_publish_and_consume(Locator::Path(root.join("index"))).await
+    test_publish_and_consume(Locator::Path(root.path().join("index"))).await
 }
