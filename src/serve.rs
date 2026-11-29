@@ -299,6 +299,15 @@ fn me_page(server_addr: &SocketAddr, token: &str) -> String {
   .warning {{ background: #fff3cd; border: 1px solid #ffdf7e; border-left: 6px solid #e6a700; border-radius: 6px; padding: 1rem 1.2rem; margin: 1.5rem 0; }}
   .warning strong {{ display: block; margin-bottom: .4rem; }}
   code {{ background: #f5f5f5; padding: .15rem .35rem; border-radius: 4px; }}
+  .pre-wrap {{ position: relative; }}
+  .pre-wrap pre {{ margin: 0; }}
+  .copy-btn {{
+    position: absolute; top: .5rem; right: .5rem;
+    font-size: .75rem; padding: .25rem .6rem;
+    background: #fff; border: 1px solid #ccc; border-radius: 4px;
+    cursor: pointer; color: #333;
+  }}
+  .copy-btn:hover {{ background: #f0f0f0; }}
 </style>
 </head>
 <body>
@@ -316,24 +325,49 @@ to this registry &mdash; protect it accordingly.
 </div>
 
 <h2>Your token</h2>
-<pre>{token}</pre>
+<div class="pre-wrap">
+<pre>Bearer {token}</pre>
+<button class="copy-btn" onclick="copyToClipboard(this)">Copy</button>
+</div>
 
 <h2>Cargo configuration</h2>
 <p>First, register this registry's index with Cargo (there's no <code>cargo</code> command for
 this step, so add it by hand to <code>~/.cargo/config.toml</code>):</p>
+<div class="pre-wrap">
 <pre># ~/.cargo/config.toml
 [registries.crates-registry]
 index = "http://{addr}/git/index"</pre>
+<button class="copy-btn" onclick="copyToClipboard(this)">Copy</button>
+</div>
 
 <p>Then store the token by running:</p>
+<div class="pre-wrap">
 <pre>cargo login --registry crates-registry</pre>
-<p>and pasting the token above (including the <code>Bearer </code> prefix &mdash; Cargo sends it
-verbatim in the <code>Authorization</code> header) when prompted. This lets Cargo write
+<button class="copy-btn" onclick="copyToClipboard(this)">Copy</button>
+</div>
+<p>and pasting the value above when prompted. This lets Cargo write
 <code>~/.cargo/credentials.toml</code> itself with the correct permissions, instead of you
 hand-editing that file.</p>
 
 <p>Then publish with:</p>
+<div class="pre-wrap">
 <pre>cargo publish --registry crates-registry</pre>
+<button class="copy-btn" onclick="copyToClipboard(this)">Copy</button>
+</div>
+
+<script>
+function copyToClipboard(button) {{
+  var pre = button.previousElementSibling;
+  var text = pre.textContent;
+  navigator.clipboard.writeText(text).then(function () {{
+    var original = button.textContent;
+    button.textContent = 'Copied!';
+    setTimeout(function () {{
+      button.textContent = original;
+    }}, 1500);
+  }});
+}}
+</script>
 </body>
 </html>
 "#,
