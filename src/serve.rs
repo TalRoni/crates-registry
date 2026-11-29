@@ -126,7 +126,7 @@ pub async fn serve(
             .with_context(|| format!("failed to load/generate auth token from {}", token_file.display()))?,
     );
 
-    let frontend = serve_frontend(root);
+    let frontend = serve_frontend(root, token.clone());
     let crates_folder = Arc::new(root.join("crates"));
     let index_folder = root.join("index");
     let git_index = Arc::new(
