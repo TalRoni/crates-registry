@@ -1,5 +1,7 @@
 FROM node:bullseye AS frontend-builder
 
+RUN npm install -g yarn
+
 COPY ./frontend /code/frontend
 WORKDIR /code/frontend
 RUN yarn install
