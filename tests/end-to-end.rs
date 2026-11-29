@@ -338,3 +338,87 @@ async fn get_filesystem() {
     let (_handle, root, _, token) = serve_registry().await;
     test_publish_and_consume(Locator::Path(root.path().join("index")), &token).await
 }
+
+/// `GET /me` should render the live token page. Per maintainer decision
+/// this endpoint is intentionally unauthenticated (the whole server is
+/// expected to run behind a VPN / network-level access control instead),
+/// so a plain request without any `Authorization` header must succeed
+/// and the body must contain the current token.
+#[tokio::test]
+async fn me_endpoint_returns_current_token() {
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("http://{}/me", addr))
+        .send()
+        .await
+        .expect("failed to send request to /me");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("failed to read /me body");
+    assert!(
+        body.contains(&token),
+        "expected /me body to contain the current token"
+    );
+}
+
+/// A missing or malformed `Authorization` header must be rejected (403)
+/// on every protected (auth-gated) route: `/api/v1/crates/new` and
+/// `/api/load-pack-file`.
+#[tokio::test]
+async fn protected_routes_reject_missing_or_malformed_auth_header() {
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // No Authorization header at all.
+    let response = client
+        .put(format!("{}/api/v1/crates/new", base))
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Malformed header: missing the required "Bearer " scheme prefix.
+    let response = client
+        .put(format!("{}/api/v1/crates/new", base))
+        .header("Authorization", token.clone())
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Wrong scheme entirely.
+    let response = client
+        .put(format!("{}/api/v1/crates/new", base))
+        .header("Authorization", "Basic dXNlcjpwYXNz")
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Same checks against /api/load-pack-file, now that it's gated too.
+    let response = client
+        .put(format!("{}/api/load-pack-file", base))
+        .header("Content-Type", "application/x-tar")
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = client
+        .put(format!("{}/api/load-pack-file", base))
+        .header("Content-Type", "application/x-tar")
+        .header("Authorization", "Bearer not-the-real-token")
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("failed to send request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
