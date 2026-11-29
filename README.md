@@ -94,5 +94,8 @@ Tow utilities to import new crates:
 
 You can also publish crates using the `cargo publish` command.
 
+## Releasing / CD
+Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which builds the Docker image and publishes it to Docker Hub tagged with both the version (without the leading `v`) and `latest`.
+
 ## License
 Licensed under the terms of the GNU GENERAL PUBLIC LICENSE Version 3 and the Apache License (Version 2.0)
