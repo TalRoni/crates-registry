@@ -280,6 +280,27 @@ async fn publish_and_consume_download_endpoint() {
 
 }
 
+/// A crafted name or version containing a path traversal sequence must
+/// be rejected with 400, not used to build a file system path (see
+/// issue #27: the write-side/publish traversal was fixed first, this
+/// covers the matching read-side/download traversal).
+#[tokio::test]
+async fn download_rejects_path_traversal() {
+    let (_handle, _reg_root, addr, _token) = serve_registry().await;
+
+    let traversal_name_status =
+        send_download_request(addr, Method::GET, "..%2f..%2f..%2fetc%2fpasswd", "1.0.0").await;
+    assert_eq!(traversal_name_status, 400);
+
+    let traversal_version_status =
+        send_download_request(addr, Method::GET, "my-lib", "..%2f..%2f..%2fetc%2fpasswd").await;
+    assert_eq!(traversal_version_status, 400);
+
+    let invalid_charset_status =
+        send_download_request(addr, Method::GET, "my-lib", "1.0.0%5Cevil").await;
+    assert_eq!(invalid_charset_status, 400);
+}
+
 async fn test_publish_and_consume(registry_locator: Locator, token: &str) {
     let src_root = tempdir().unwrap();
     let src_root = src_root.path();

@@ -179,16 +179,37 @@ pub fn crate_file_name(name: &str, version: &str) -> String {
     format!("{}-{}.crate", name, version)
 }
 
+/// Maximum length we allow for a crate name. This matches crates.io's
+/// own limit and, combined with the charset restriction below, also
+/// bounds how large a single path component derived from a name can
+/// get (a minor DoS/resource-abuse mitigation; see issue #27 review).
+const MAX_CRATE_NAME_LEN: usize = 64;
+
+/// Maximum length we allow for a crate version string. Real semver
+/// versions are short; this is a generous upper bound that still
+/// prevents unbounded path components.
+const MAX_CRATE_VERSION_LEN: usize = 128;
+
 /// Check whether `name` is a valid crate name that is safe to use for
 /// constructing file system paths.
 ///
 /// This restricts crate names to a known-safe charset (ASCII
-/// alphanumerics, `-`, and `_`) and rejects empty strings. In
-/// particular, this rejects any path separators (`/`, `\`) as well as
-/// `.` (and so also `..`), preventing path traversal attacks via a
-/// crafted crate name (see issue #27).
-fn is_valid_crate_name(name: &str) -> bool {
+/// alphanumerics, `-`, and `_`), rejects empty strings, and caps the
+/// length. In particular, this rejects any path separators (`/`, `\`)
+/// as well as `.` (and so also `..`), preventing path traversal attacks
+/// via a crafted crate name (see issue #27).
+///
+/// This is intentionally narrower in scope than full crates.io name
+/// validation (e.g. it allows `_`-only or digit-leading names): the
+/// goal here is solely to make the name safe to embed in a file system
+/// path, not to fully replicate crates.io's naming rules.
+///
+/// This helper is shared between the publish path (`publish.rs`) and
+/// the download path (`serve.rs`) so both stay in sync; see issue #27
+/// review for why this must not be publish-only.
+pub(crate) fn is_valid_crate_name(name: &str) -> bool {
     !name.is_empty()
+        && name.len() <= MAX_CRATE_NAME_LEN
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -199,11 +220,17 @@ fn is_valid_crate_name(name: &str) -> bool {
 ///
 /// This restricts crate versions to a known-safe charset (ASCII
 /// alphanumerics, `-`, `_`, `.`, and `+`, which covers valid semver
-/// strings including pre-release/build metadata) while still rejecting
-/// path separators (`/`, `\`) and any `..` path traversal sequence (see
-/// issue #27).
-fn is_valid_crate_version(version: &str) -> bool {
+/// strings including pre-release/build metadata), caps the length, and
+/// still rejects path separators (`/`, `\`) and any `..` path traversal
+/// sequence (see issue #27).
+///
+/// As with [`is_valid_crate_name`], this is intentionally
+/// traversal-focused rather than a full semver validator (e.g. it
+/// doesn't enforce semver shape), and is shared between `publish.rs`
+/// and `serve.rs`.
+pub(crate) fn is_valid_crate_version(version: &str) -> bool {
     !version.is_empty()
+        && version.len() <= MAX_CRATE_VERSION_LEN
         && !version.contains("..")
         && version.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+')
@@ -414,6 +441,15 @@ mod tests {
     }
 
     #[test]
+    fn crate_name_rejects_too_long() {
+        let too_long = "a".repeat(MAX_CRATE_NAME_LEN + 1);
+        assert!(!is_valid_crate_name(&too_long));
+
+        let max_len = "a".repeat(MAX_CRATE_NAME_LEN);
+        assert!(is_valid_crate_name(&max_len));
+    }
+
+    #[test]
     fn crate_version_rejects_path_traversal() {
         assert!(!is_valid_crate_version("../../etc/passwd"));
         assert!(!is_valid_crate_version("1.0.0/../../etc"));
@@ -428,5 +464,14 @@ mod tests {
         assert!(is_valid_crate_version("1.0.0"));
         assert!(is_valid_crate_version("1.0.0-alpha.1"));
         assert!(is_valid_crate_version("1.0.0+build.123"));
+    }
+
+    #[test]
+    fn crate_version_rejects_too_long() {
+        let too_long = "1.".to_string() + &"0".repeat(MAX_CRATE_VERSION_LEN);
+        assert!(!is_valid_crate_version(&too_long));
+
+        let max_len = "0".repeat(MAX_CRATE_VERSION_LEN);
+        assert!(is_valid_crate_version(&max_len));
     }
 }
