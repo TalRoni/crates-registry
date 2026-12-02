@@ -21,6 +21,13 @@ use crate::unpack;
 
 static FRONTEND: Dir<'_> = include_dir!("$OUT_DIR/frontend_dist_folder/");
 
+/// Upper bound on the size of an uploaded pack tar accepted by
+/// `PUT /api/load-pack-file`. Without this, `warp::body::bytes()` would
+/// buffer an unbounded request body into memory, letting any caller with
+/// a valid bearer token exhaust server memory (DoS). Chosen generously
+/// since pack files bundle whole Rust toolchain installations.
+const MAX_PACK_FILE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+
 fn available_platforms(root: &Path) -> Result<Vec<String>> {
     Ok(std::fs::read_dir(root.join("rustup").join("dist"))?
         .map(|entry| {
@@ -132,15 +139,15 @@ fn frontend_api(
     let path_for_loading = root.to_path_buf();
     // `/api/load-pack-file` unpacks an uploaded tar archive directly into
     // the registry root, so it's gated behind the same shared bearer
-    // token as `/api/v1/crates/new`.
-    //
-    // TODO: this handler still has no request-size limit and runs the
-    // (potentially large, blocking) unpack on the async executor without
-    // offloading it (e.g. via `spawn_blocking`); see PR #26 review notes.
+    // token as `/api/v1/crates/new`, and the body is capped at
+    // `MAX_PACK_FILE_BYTES` to bound memory use (see issue #29). The
+    // actual unpack runs via `tokio::task::spawn_blocking` (src/pack.rs)
+    // so it doesn't block the async executor.
     let load_pack_file = warp::path("api")
         .and(warp::path("load-pack-file"))
         .and(warp::put())
         .and(with_auth(token))
+        .and(warp::body::content_length_limit(MAX_PACK_FILE_BYTES))
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("Content-Type"))
         .and_then(move |data: Bytes, content_type: Option<String>| {
