@@ -19,7 +19,7 @@ WORKDIR /code
 COPY --from=frontend-builder /code/frontend/build /code/frontend/build
 RUN cargo build --release
 
-FROM debian:bullseye
+FROM debian:bookworm
 
 RUN apt update && apt install -y git
 RUN git config --global user.name "Crates Registry"
