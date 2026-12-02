@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::anyhow;
 use anyhow::Context as _;
 use anyhow::Error;
 use anyhow::Result;
@@ -29,6 +30,8 @@ use crate::index::handle_git;
 use crate::index::Index;
 use crate::publish::crate_file_name;
 use crate::publish::crate_path;
+use crate::publish::is_valid_crate_name;
+use crate::publish::is_valid_crate_version;
 use crate::publish::publish_crate;
 use crate::serve_frontend;
 
@@ -212,7 +215,26 @@ pub async fn serve(
         .and(
             warp::get().or(warp::head()).unify()
         )
-        .map(move |name: String, version: String| {
+        .and_then(move |name: String, version: String| async move {
+            // Validate the name/version before using them to build any
+            // file system path below. These are the same checks used on
+            // the publish path (see `publish.rs` / issue #27); without
+            // them, a crafted name/version (e.g. containing `../`) could
+            // be used to read files outside the intended crates
+            // directory via a download request.
+            if !is_valid_crate_name(&name) {
+                return Err(warp::reject::custom(ServerError(anyhow!(
+                    "crate name '{}' is invalid: only ASCII alphanumeric characters, '-', and '_' are allowed",
+                    name
+                ))));
+            }
+            if !is_valid_crate_version(&version) {
+                return Err(warp::reject::custom(ServerError(anyhow!(
+                    "crate version '{}' is invalid: only ASCII alphanumeric characters, '-', '_', '.', and '+' are allowed",
+                    version
+                ))));
+            }
+
             let crate_path = crate_path(&name).join(crate_file_name(&name, &version));
             let path = format!(
                 "/crates/{}",
@@ -222,11 +244,9 @@ pub async fn serve(
                     .join("/")
             );
 
-            // TODO: Ideally we shouldn't unwrap here. That's not that easily
-            //       possible, though, because then we'd need to handle errors
-            //       and we can't use the response function because it will
-            //       overwrite the HTTP status even on success.
-            path.parse::<Uri>().map(warp::redirect).unwrap()
+            path.parse::<Uri>()
+                .map(warp::redirect)
+                .map_err(|err| warp::reject::custom(ServerError(Error::from(err))))
         })
         .with(warp::trace::request());
     // `/api/v1/crates/new` is the only mutating endpoint today, so it's
