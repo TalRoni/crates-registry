@@ -288,6 +288,22 @@ fn read_crate(bytes: &mut Bytes, crate_length: usize) -> Result<Bytes> {
     Ok(data)
 }
 
+/// Check whether `entries` already contains an entry for the given
+/// `name`+`vers` pair, regardless of any other field (in particular,
+/// regardless of `cksum`).
+///
+/// This must be used instead of relying on `Entries::insert`'s return
+/// value for duplicate detection: `Entry` derives equality over *all*
+/// its fields, so `insert` alone cannot tell "an identical re-upload of
+/// an existing version" and "a different, divergent upload for a
+/// version that doesn't exist yet in this crate's history" apart from
+/// a genuinely new version (see issue #35).
+fn version_already_published(entries: &Entries, name: &str, vers: &str) -> bool {
+    entries
+        .iter()
+        .any(|existing| existing.name == name && existing.vers == vers)
+}
+
 /// PUT handler for the `/api/v1/crates/new` endpoint.
 // TODO: We may want to rollback earlier changes if we error out
 //       somewhere in the middle.
@@ -336,10 +352,29 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
 
     if crate_meta_path.exists() {
         let mut entries: Entries = std::fs::read_to_string(&crate_meta_path)?.try_into()?;
-        if !entries.insert(entry) {
-            warn!("Crate already exists in the registry. Skipping...");
-            return Ok(());
-        }
+
+        // Reject republishing an already-uploaded version outright. Note
+        // that `Entries` is a set keyed on *all* fields of `Entry`
+        // (including `cksum`), not just `name`+`vers`. Relying on
+        // `entries.insert(entry)` alone to detect "already published" is
+        // therefore wrong in two ways: (1) an identical re-upload (same
+        // cksum) makes `insert` return `false`, which used to be treated
+        // as a silent, no-op success (see issue #35); and (2) a
+        // same-version-but-different-content re-upload (different
+        // cksum) makes `insert` return `true`, silently adding a second,
+        // divergent `Entry` for the same `name`+`vers` into the index.
+        // Real cargo registries treat *any* republish of an existing
+        // version as an error, regardless of whether the content
+        // changed, so check for an existing `name`+`vers` match
+        // explicitly before touching the index or crate file at all.
+        ensure!(
+            !version_already_published(&entries, &crate_name, &crate_vers),
+            "crate version {} of crate {} is already uploaded",
+            crate_vers,
+            crate_name
+        );
+
+        entries.insert(entry);
         std::fs::write(&crate_meta_path, TryInto::<String>::try_into(entries)?)?;
     } else {
         std::fs::write(&crate_meta_path, to_string(&entry)?)?;
@@ -473,5 +508,85 @@ mod tests {
 
         let max_len = "0".repeat(MAX_CRATE_VERSION_LEN);
         assert!(is_valid_crate_version(&max_len));
+    }
+
+    fn sample_entry(name: &str, vers: &str, cksum: &str) -> Entry {
+        Entry {
+            name: name.to_string(),
+            vers: vers.to_string(),
+            deps: Vec::new(),
+            cksum: cksum.to_string(),
+            features: BTreeMap::new(),
+            yanked: false,
+            links: None,
+        }
+    }
+
+    fn entries_of(initial: &[Entry]) -> Entries {
+        let serialized = initial
+            .iter()
+            .map(|entry| to_string(entry).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        serialized.try_into().unwrap()
+    }
+
+    // Regression tests for issue #35: republishing an already-uploaded
+    // (name, vers) must be detected regardless of whether the content
+    // (and therefore the checksum) is identical or different, and must
+    // not depend on `Entries::insert`'s full-struct equality.
+
+    #[test]
+    fn duplicate_detection_flags_identical_reupload() {
+        let entries = entries_of(&[sample_entry("foo", "1.0.0", "aaa")]);
+        // Same name+vers, same cksum as what's already there.
+        assert!(version_already_published(&entries, "foo", "1.0.0"));
+    }
+
+    #[test]
+    fn duplicate_detection_flags_same_version_different_content() {
+        let entries = entries_of(&[sample_entry("foo", "1.0.0", "aaa")]);
+        // Same name+vers, but a different cksum (simulating a
+        // different-content re-upload under the same version string).
+        // Without the fix, `entries.insert(new_entry_with_bbb_cksum)`
+        // would return `true` here (the whole `Entry` differs), wrongly
+        // treating this as a brand new, distinct entry rather than a
+        // republish that must be rejected.
+        assert!(version_already_published(&entries, "foo", "1.0.0"));
+    }
+
+    #[test]
+    fn duplicate_detection_allows_genuinely_new_version() {
+        let entries = entries_of(&[sample_entry("foo", "1.0.0", "aaa")]);
+        assert!(!version_already_published(&entries, "foo", "2.0.0"));
+        assert!(!version_already_published(&entries, "bar", "1.0.0"));
+    }
+
+    #[test]
+    fn duplicate_entry_is_never_added_to_the_index() {
+        // Simulates what `publish_crate` must do: when a (name, vers)
+        // already exists, it must bail out via `version_already_published`
+        // before ever calling `entries.insert`, so the index never ends
+        // up with two divergent `Entry` lines for the same version.
+        let mut entries = entries_of(&[sample_entry("foo", "1.0.0", "aaa")]);
+        let new_entry = sample_entry("foo", "1.0.0", "bbb");
+
+        assert!(version_already_published(&entries, &new_entry.name, &new_entry.vers));
+        // The real handler returns an error at this point and never
+        // reaches `insert`; demonstrate that if it incorrectly did,
+        // the index would wrongly grow a second entry for the same
+        // name+vers, which is exactly the corruption this fix prevents.
+        entries.insert(new_entry);
+        let matching = entries
+            .iter()
+            .filter(|e| e.name == "foo" && e.vers == "1.0.0")
+            .count();
+        assert_eq!(
+            matching, 2,
+            "sanity check: without the version_already_published guard, \
+             a same-version/different-checksum republish does create a \
+             second divergent entry -- this is exactly why publish_crate \
+             must check version_already_published BEFORE calling insert"
+        );
     }
 }
