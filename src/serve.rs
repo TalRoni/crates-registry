@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -118,11 +119,19 @@ where
 }
 
 /// Serve a registry at the given path on the given socket address.
+///
+/// `tls` is an optional `(cert_path, key_path)` PEM pair. When supplied,
+/// the server terminates TLS itself and serves HTTPS; when `None` (the
+/// default, unchanged behavior), it serves plain HTTP exactly as before.
+/// TLS is only supported when `binding` resolves to a plain address
+/// (`ServerBinding::Addr`) — serving TLS on a pre-bound `TcpListener` is
+/// not supported by the underlying warp TLS server and returns an error.
 pub async fn serve(
     root: &Path,
     binding: impl Into<ServerBinding>,
     server_addr: SocketAddr,
     token_file: &Path,
+    tls: Option<(PathBuf, PathBuf)>,
 ) -> Result<()> {
     let token = Arc::new(
         load_or_generate_token(token_file)
@@ -296,9 +305,31 @@ pub async fn serve(
     // can be executed on any runtime." not even the call itself can
     // happen outside of a tokio runtime. Boy.
 
-    warp::serve(routes)
-        .run_incoming(TcpListenerStream::new(binding.into().to_listener().await?))
-        .await;
+    match tls {
+        Some((cert_path, key_path)) => {
+            let addr = match binding.into() {
+                ServerBinding::Addr(addr) => addr,
+                ServerBinding::Listener(_) => {
+                    return Err(anyhow!(
+                        "TLS is not supported when serving on a pre-bound listener; \
+                         pass a socket address instead of a `TcpListener` to use --tls-cert/--tls-key"
+                    ))
+                }
+            };
+            info!("serving with TLS on https://{}", addr);
+            warp::serve(routes)
+                .tls()
+                .cert_path(&cert_path)
+                .key_path(&key_path)
+                .run(addr)
+                .await;
+        }
+        None => {
+            warp::serve(routes)
+                .run_incoming(TcpListenerStream::new(binding.into().to_listener().await?))
+                .await;
+        }
+    }
 
     Ok(())
 }

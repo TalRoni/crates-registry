@@ -80,4 +80,77 @@ pub struct ServeArgs {
     /// file via the `REGISTRY_TOKEN` environment variable.
     #[arg(long)]
     pub token_file: Option<PathBuf>,
+    /// Path to a PEM-encoded TLS certificate to serve HTTPS instead of
+    /// plain HTTP. Must be supplied together with `--tls-key`. When both
+    /// are omitted, the server runs as plain HTTP (unchanged default).
+    #[arg(long, requires = "tls_key")]
+    pub tls_cert: Option<PathBuf>,
+    /// Path to a PEM-encoded TLS private key, paired with `--tls-cert` to
+    /// enable HTTPS.
+    #[arg(long, requires = "tls_cert")]
+    pub tls_key: Option<PathBuf>,
+}
+
+impl ServeArgs {
+    /// Assemble the optional (cert, key) TLS pair for `serve()`.
+    ///
+    /// clap's `requires` attributes on `--tls-cert`/`--tls-key` already
+    /// prevent only one of the two from being supplied, but this stays
+    /// defensive (and is unit-testable) in case `ServeArgs` is ever built
+    /// another way (e.g. tests, a library caller) that bypasses clap's
+    /// argument parsing/validation.
+    pub fn tls_config(&self) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
+        match (&self.tls_cert, &self.tls_key) {
+            (Some(cert), Some(key)) => Ok(Some((cert.clone(), key.clone()))),
+            (None, None) => Ok(None),
+            _ => Err(anyhow::anyhow!(
+                "--tls-cert and --tls-key must both be supplied together to enable HTTPS"
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(tls_cert: Option<PathBuf>, tls_key: Option<PathBuf>) -> ServeArgs {
+        ServeArgs {
+            root_registry: PathBuf::from("/tmp/registry"),
+            binding_addr: SocketAddr::from(([0, 0, 0, 0], 5000)),
+            server_addr: SocketAddr::from(([127, 0, 0, 1], 5000)),
+            token_file: None,
+            tls_cert,
+            tls_key,
+        }
+    }
+
+    #[test]
+    fn tls_config_none_when_both_absent() {
+        assert!(args(None, None).tls_config().unwrap().is_none());
+    }
+
+    #[test]
+    fn tls_config_some_when_both_present() {
+        let cert = PathBuf::from("cert.pem");
+        let key = PathBuf::from("key.pem");
+        let config = args(Some(cert.clone()), Some(key.clone()))
+            .tls_config()
+            .unwrap();
+        assert_eq!(config, Some((cert, key)));
+    }
+
+    #[test]
+    fn tls_config_errors_when_only_cert_present() {
+        assert!(args(Some(PathBuf::from("cert.pem")), None)
+            .tls_config()
+            .is_err());
+    }
+
+    #[test]
+    fn tls_config_errors_when_only_key_present() {
+        assert!(args(None, Some(PathBuf::from("key.pem")))
+            .tls_config()
+            .is_err());
+    }
 }

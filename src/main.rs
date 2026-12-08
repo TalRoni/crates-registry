@@ -35,11 +35,13 @@ async fn main() -> Result<()> {
                 .token_file
                 .clone()
                 .unwrap_or_else(|| serve_args.root_registry.join("token.txt"));
+            let tls = serve_args.tls_config()?;
             serve(
                 &serve_args.root_registry,
                 serve_args.binding_addr,
                 serve_args.server_addr,
                 &token_file,
+                tls,
             )
             .await?
         }

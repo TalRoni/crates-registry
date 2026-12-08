@@ -52,6 +52,17 @@ $ docker run -d --name crates-registry -e RUST_LOG=info -v /path/to/mirror-folde
 (Modify /path/to/registry port and server-IP as needed)
 Run `crates-registry serve --help` for all available options.
 
+#### Serving over HTTPS
+By default the server serves plain HTTP. To terminate TLS directly (no
+reverse proxy required), pass a PEM certificate and private key together:
+```bash
+$ crates-registry serve --root-registry /registry \
+    --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
+```
+`--tls-cert` and `--tls-key` must be supplied together — passing only one
+of them is a usage error. Omitting both keeps the previous plain-HTTP
+behavior unchanged.
+
 ## Configuring your environment
 Once you have a server set up and running, it's time to tell your rust components to use it.
 
