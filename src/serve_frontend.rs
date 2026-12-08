@@ -29,12 +29,12 @@ static FRONTEND: Dir<'_> = include_dir!("$OUT_DIR/frontend_dist_folder/");
 const MAX_PACK_FILE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 fn available_platforms(root: &Path) -> Result<Vec<String>> {
-    Ok(std::fs::read_dir(root.join("rustup").join("dist"))?
+    std::fs::read_dir(root.join("rustup").join("dist"))?
         .map(|entry| {
             let platform_folder = entry?;
             Ok(platform_folder.file_name().to_str().unwrap().to_owned())
         })
-        .collect::<Result<Vec<_>>>()?)
+        .collect::<Result<Vec<_>>>()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,7 +59,7 @@ fn extract_available_platforms_for_channel(
             .get("versions")?
             .as_table()?
             .values()
-            .flat_map(|v| v.as_array().map(Clone::clone).unwrap_or_default())
+            .flat_map(|v| v.as_array().cloned().unwrap_or_default())
             .filter_map(|p| {
                 let p = p.as_str()?;
                 let prefix = format!("cargo-{}-", version_name);
@@ -87,7 +87,7 @@ fn available_versions(root: &Path) -> Result<Versions> {
                     .ok_or(anyhow!("strip_suffix NoneError"))?
             };
             let platforms: Vec<String> =
-                extract_available_platforms_for_channel(&conf_file, &version_name)
+                extract_available_platforms_for_channel(&conf_file, version_name)
                     .ok_or(anyhow!("None Error channel config"))?;
             let version_name = if is_nightly {
                 let date = file_name
@@ -117,10 +117,9 @@ fn frontend_api(
         .and_then(move || {
             let path_for_api = path_for_platforms.clone();
             async move {
-                let res = available_platforms(&path_for_api)
+                available_platforms(&path_for_api)
                     .map_err(|e| warp::reject::custom(ServerError(e)))
-                    .map(|platforms| warp::reply::json(&platforms));
-                res
+                    .map(|platforms| warp::reply::json(&platforms))
             }
         });
 
@@ -183,14 +182,12 @@ pub fn serve_frontend(
     root: &Path,
     token: Arc<String>,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
-    let home_page = warp::path::end()
-        .and(warp::get())
-        .and_then(|| async {
-            FRONTEND
-                .get_file("index.html")
-                .ok_or_else(warp::reject::not_found)
-                .map(|f| warp::reply::html(f.contents()))
-        });
+    let home_page = warp::path::end().and(warp::get()).and_then(|| async {
+        FRONTEND
+            .get_file("index.html")
+            .ok_or_else(warp::reject::not_found)
+            .map(|f| warp::reply::html(f.contents()))
+    });
 
     let static_files = warp::get()
         .and(warp::path::tail())
@@ -201,6 +198,6 @@ pub fn serve_frontend(
                 .map(|f| Response::new(Body::from(f.contents())))
         });
 
-    let api = frontend_api(&root, token);
+    let api = frontend_api(root, token);
     home_page.or(api).or(static_files)
 }

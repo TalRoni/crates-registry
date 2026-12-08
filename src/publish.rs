@@ -232,9 +232,9 @@ pub(crate) fn is_valid_crate_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= MAX_CRATE_VERSION_LEN
         && !version.contains("..")
-        && version.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+')
-        })
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
 /// Extract and parse a `u32` value from a `Bytes` object.
@@ -571,7 +571,11 @@ mod tests {
         let mut entries = entries_of(&[sample_entry("foo", "1.0.0", "aaa")]);
         let new_entry = sample_entry("foo", "1.0.0", "bbb");
 
-        assert!(version_already_published(&entries, &new_entry.name, &new_entry.vers));
+        assert!(version_already_published(
+            &entries,
+            &new_entry.name,
+            &new_entry.vers
+        ));
         // The real handler returns an error at this point and never
         // reaches `insert`; demonstrate that if it incorrectly did,
         // the index would wrongly grow a second entry for the same

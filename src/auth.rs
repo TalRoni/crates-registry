@@ -162,8 +162,9 @@ pub fn load_or_generate_token(path: &Path) -> Result<String> {
             );
             regenerate(path)
         }
-        Err(err) => Err(err)
-            .with_context(|| format!("failed to read token file {}", path.display())),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to read token file {}", path.display()))
+        }
     }
 }
 
@@ -182,33 +183,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// A warp filter that enforces a valid `Authorization: Bearer <token>`
 /// header, rejecting the request with [`AuthError`] otherwise.
-pub fn with_auth(
-    token: Arc<String>,
-) -> impl Filter<Extract = (), Error = Rejection> + Clone {
-    warp::header::optional::<String>("authorization").and_then(move |header: Option<String>| {
-        let token = token.clone();
-        async move {
-            let header = header.ok_or_else(|| {
-                warp::reject::custom(AuthError(
-                    "missing Authorization header".to_string(),
-                ))
-            })?;
+pub fn with_auth(token: Arc<String>) -> impl Filter<Extract = (), Error = Rejection> + Clone {
+    warp::header::optional::<String>("authorization")
+        .and_then(move |header: Option<String>| {
+            let token = token.clone();
+            async move {
+                let header = header.ok_or_else(|| {
+                    warp::reject::custom(AuthError("missing Authorization header".to_string()))
+                })?;
 
-            let provided = header.strip_prefix(BEARER_PREFIX).ok_or_else(|| {
-                warp::reject::custom(AuthError(
-                    "Authorization header must use the 'Bearer <token>' scheme".to_string(),
-                ))
-            })?;
+                let provided = header.strip_prefix(BEARER_PREFIX).ok_or_else(|| {
+                    warp::reject::custom(AuthError(
+                        "Authorization header must use the 'Bearer <token>' scheme".to_string(),
+                    ))
+                })?;
 
-            if constant_time_eq(provided.as_bytes(), token.as_bytes()) {
-                Ok(())
-            } else {
-                Err(warp::reject::custom(AuthError(
-                    "invalid or missing authentication token".to_string(),
-                )))
+                if constant_time_eq(provided.as_bytes(), token.as_bytes()) {
+                    Ok(())
+                } else {
+                    Err(warp::reject::custom(AuthError(
+                        "invalid or missing authentication token".to_string(),
+                    )))
+                }
             }
-        }
-    }).untuple_one()
+        })
+        .untuple_one()
 }
 
 #[cfg(test)]

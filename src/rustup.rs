@@ -54,7 +54,11 @@ pub enum SyncError {
 
 #[derive(Deserialize, Debug)]
 pub struct TargetUrls {
+    // Kept for completeness with the upstream rustup manifest format, even
+    // though this registry doesn't currently read these fields itself.
+    #[allow(dead_code)]
     pub url: String,
+    #[allow(dead_code)]
     pub hash: String,
     pub xz_url: String,
     pub xz_hash: String,
@@ -62,6 +66,7 @@ pub struct TargetUrls {
 
 #[derive(Deserialize, Debug)]
 pub struct Target {
+    #[allow(dead_code)]
     pub available: bool,
 
     #[serde(flatten)]
@@ -70,6 +75,7 @@ pub struct Target {
 
 #[derive(Deserialize, Debug)]
 pub struct Pkg {
+    #[allow(dead_code)]
     pub version: String,
     pub target: HashMap<String, Target>,
 }
@@ -77,6 +83,7 @@ pub struct Pkg {
 #[derive(Deserialize, Debug)]
 pub struct Channel {
     #[serde(alias = "manifest-version")]
+    #[allow(dead_code)]
     pub manifest_version: String,
     pub date: String,
     pub pkg: HashMap<String, Pkg>,
@@ -115,7 +122,7 @@ impl<'a> IntoIterator for &'a Platforms {
 
     fn into_iter(self) -> Self::IntoIter {
         PlatformsIntoIterator {
-            platforms: &self,
+            platforms: self,
             index: 0,
         }
     }
@@ -461,7 +468,7 @@ pub fn add_to_channel_history(
         Err(SyncError::Io(_)) => ChannelHistoryFile {
             versions: HashMap::new(),
         },
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
 
     let files = files.iter().map(|(f, _)| f.to_string());
@@ -594,7 +601,7 @@ pub async fn download_pinned_rust_version(
     root_registry: &Path,
     pack_args: &PackArgs,
 ) -> Result<()> {
-    let platforms = get_platforms(&pack_args).await?;
+    let platforms = get_platforms(pack_args).await?;
     let user_agent =
         HeaderValue::from_str(&format!("Offline Mirror/{}", env!("CARGO_PKG_VERSION")))?;
     info!(
@@ -615,7 +622,7 @@ pub async fn download_pinned_rust_version(
         if let Err(e) = sync_rustup_channel(
             root_registry,
             pack_args,
-            &rust_version,
+            rust_version,
             &user_agent,
             &platforms,
         )
@@ -637,7 +644,7 @@ pub async fn download_pinned_rust_version(
 }
 
 pub async fn download_latest(root_registry: &Path, pack_args: &PackArgs) -> Result<()> {
-    let platforms = get_platforms(&pack_args).await?;
+    let platforms = get_platforms(pack_args).await?;
     let user_agent =
         HeaderValue::from_str(&format!("Offline Mirror/{}", env!("CARGO_PKG_VERSION")))?;
 

@@ -16,17 +16,9 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tracing::info;
 
-use warp::http::StatusCode;
-use warp::http::Uri;
-use warp::reject::Reject;
-use warp::{Filter, Reply, reply, trace};
-use warp::fs::File;
-use warp::Rejection;
-use warp::reply::Response;
-use warp::trace::Info;
+use crate::auth::load_or_generate_token;
 use crate::auth::with_auth;
 use crate::auth::AuthError;
-use crate::auth::load_or_generate_token;
 use crate::index::handle_git;
 use crate::index::Index;
 use crate::publish::crate_file_name;
@@ -35,6 +27,11 @@ use crate::publish::is_valid_crate_name;
 use crate::publish::is_valid_crate_version;
 use crate::publish::publish_crate;
 use crate::serve_frontend;
+use warp::http::StatusCode;
+use warp::http::Uri;
+use warp::reject::Reject;
+use warp::Rejection;
+use warp::{reply, Filter, Reply};
 
 #[derive(Debug)]
 pub(crate) struct ServerError(pub(crate) anyhow::Error);
@@ -89,6 +86,7 @@ impl From<TcpListener> for ServerBinding {
 }
 
 impl ServerBinding {
+    #[allow(clippy::wrong_self_convention)]
     async fn to_listener(self) -> Result<TcpListener> {
         Ok(match self {
             ServerBinding::Addr(addr) => TcpListener::bind(addr).await?,
@@ -133,10 +131,12 @@ pub async fn serve(
     token_file: &Path,
     tls: Option<(PathBuf, PathBuf)>,
 ) -> Result<()> {
-    let token = Arc::new(
-        load_or_generate_token(token_file)
-            .with_context(|| format!("failed to load/generate auth token from {}", token_file.display()))?,
-    );
+    let token = Arc::new(load_or_generate_token(token_file).with_context(|| {
+        format!(
+            "failed to load/generate auth token from {}",
+            token_file.display()
+        )
+    })?);
 
     let frontend = serve_frontend(root, token.clone());
     let crates_folder = Arc::new(root.join("crates"));
@@ -186,7 +186,7 @@ pub async fn serve(
                             body,
                             query,
                         )
-                            .await,
+                        .await,
                     )
                 }
             },
@@ -198,22 +198,24 @@ pub async fn serve(
     // downloading the .crate files, to which we redirect from the
     // download handler below.
     let crates = warp::path("crates")
-        .and(warp::fs::dir(crates_folder.to_path_buf())
-            // warp::fs::dir uses `and_then` so if file is missing it will try to find another route that match
-            // until returning Method not allowed...
-            // so we fix that by returning not found explicitly
-            .recover(
-                |err: Rejection| async {
+        .and(
+            warp::fs::dir(crates_folder.to_path_buf())
+                // warp::fs::dir uses `and_then` so if file is missing it will try to find another route that match
+                // until returning Method not allowed...
+                // so we fix that by returning not found explicitly
+                .recover(|err: Rejection| async {
                     if err.is_not_found() {
-                        return Ok(reply::with_status(reply::json(&RegistryError {
-                            detail: "Not found".to_string(),
-                        }), StatusCode::NOT_FOUND));
+                        return Ok(reply::with_status(
+                            reply::json(&RegistryError {
+                                detail: "Not found".to_string(),
+                            }),
+                            StatusCode::NOT_FOUND,
+                        ));
                     }
 
-                    return Err(err);
-                })
+                    Err(err)
+                }),
         )
-
         .with(warp::trace::request());
     let download = warp::path("api")
         .and(warp::path("v1"))
@@ -249,7 +251,7 @@ pub async fn serve(
                 "/crates/{}",
                 crate_path
                     .components()
-                    .map(|c| format!("{}", c.as_os_str().to_str().unwrap()))
+                    .map(|c| c.as_os_str().to_str().unwrap().to_string())
                     .join("/")
             );
 
@@ -265,9 +267,7 @@ pub async fn serve(
         .and(warp::path("v1"))
         .and(warp::path("crates"))
         .and(warp::path("new"))
-        .and(
-            warp::put().or(warp::head()).unify()
-        )
+        .and(warp::put().or(warp::head()).unify())
         .and(warp::path::end())
         .and(with_auth(token.clone()))
         .and(warp::body::content_length_limit(20 * 1024 * 1024))
