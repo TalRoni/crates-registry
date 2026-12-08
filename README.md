@@ -108,6 +108,25 @@ You can also publish crates using the `cargo publish` command.
 ## Releasing / CD
 Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which builds the Docker image and publishes it to Docker Hub tagged with both the version (without the leading `v`) and `latest`.
 
+## Contributing / CI
+
+Every push and pull request runs three CI jobs defined in
+`.github/workflows/docker-image.yml`:
+* `build-and-test` — builds the Docker image and runs `cargo test` inside it.
+* `lint` — `cargo fmt --all -- --check` and
+  `cargo clippy --all-targets --all-features -- -D warnings`. A PR with
+  formatting drift or new clippy warnings will fail this job.
+* `audit` — `cargo audit` against the dependency tree, failing on any new
+  RUSTSEC advisory (a short, commented ignore-list of currently-accepted,
+  tracked exceptions lives in that job's step).
+
+Run the same three checks locally before opening a PR:
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo audit
+```
+
 ## Security / Deployment
 
 **⚠️ This server has no authentication on most endpoints and must never be exposed directly to an untrusted network.**

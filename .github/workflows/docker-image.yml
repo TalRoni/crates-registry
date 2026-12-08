@@ -18,3 +18,48 @@ jobs:
 
       - name: Run tests in the Docker container
         run: docker run crates-registry-test cargo test
+
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with clippy and rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry/target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Provide a frontend/build placeholder (build.rs requires it)
+        run: mkdir -p frontend/build && echo '<html></html>' > frontend/build/index.html
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  audit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: cargo audit
+        # RUSTSEC-2026-0258 (h2 0.3.x unbounded empty DATA frames) is a
+        # known, tracked exception: fixing it means migrating off warp 0.3
+        # (pinned to hyper 0.14 / h2 0.3) to a hyper-1-based stack, which is
+        # a breaking framework migration out of scope here. See the repo
+        # issue tracker for the follow-up to actually fix it.
+        run: cargo audit --ignore RUSTSEC-2026-0258
