@@ -43,12 +43,12 @@ pub struct PackArgs {
     /// The rust versions for collecting all installation files seperated by comma.
     /// Valid versions could be "1.67.1", "1.54", and "nightly-2014-12-18".
     /// In emptry case, Crates-Registry will pack the latest versions of the stable release and the nightly release.
-    #[arg(short, long, value_delimiter=',')]
+    #[arg(short, long, value_delimiter = ',')]
     pub(crate) rust_versions: Vec<String>,
     /// The platforms for collecting seperated by comma.
     /// You can run `crates-registry platfroms-list` to show all available platfroms.
     /// Valid platforms could be x86_64-unknown-linux-gnu or x86_64-pc-windows-msvc.
-    #[arg(long, value_delimiter=',')]
+    #[arg(long, value_delimiter = ',')]
     pub(crate) platforms: Vec<String>,
     /// Number of downloads that can be ran in parallel.
     #[arg(short, long, default_value_t = 16)]

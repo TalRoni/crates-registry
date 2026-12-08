@@ -121,7 +121,7 @@ impl TryFrom<String> for Entries {
         Ok(Self(
             value
                 .lines()
-                .map(|entry| from_str::<Entry>(entry))
+                .map(from_str::<Entry>)
                 .collect::<Result<SmolSet<[Entry; 10]>, Self::Error>>()?,
         ))
     }
@@ -131,10 +131,10 @@ impl TryInto<String> for Entries {
     type Error = serde_json::Error;
 
     fn try_into(self) -> std::result::Result<String, Self::Error> {
-        Ok(process_results(
+        process_results(
             self.0.into_iter().map(|entry| to_string(&entry)),
             |mut ser_entries| ser_entries.join("\n"),
-        )?)
+        )
     }
 }
 

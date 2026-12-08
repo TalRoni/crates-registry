@@ -18,3 +18,66 @@ jobs:
 
       - name: Run tests in the Docker container
         run: docker run crates-registry-test cargo test
+
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with clippy and rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry/target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Provide a frontend/build placeholder (build.rs requires it)
+        run: mkdir -p frontend/build && echo '<html></html>' > frontend/build/index.html
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  audit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: cargo audit
+        # Known, tracked exceptions (all require a breaking warp-major-
+        # version migration to actually fix, out of scope for this gate):
+        #   - RUSTSEC-2026-0258: h2 0.3.x unbounded empty DATA frames.
+        #     Fix needs h2 >=0.4.16, which only pairs with hyper 1.x; warp
+        #     0.3 is pinned to hyper 0.14 / h2 0.3.
+        #   - RUSTSEC-2026-0349, RUSTSEC-2026-0346, RUSTSEC-2026-0049,
+        #     RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104,
+        #     RUSTSEC-2026-0382: rustls 0.22.4 / rustls-webpki 0.102.8,
+        #     pulled in by warp 0.3's `tls` feature (via tokio-rustls 0.25,
+        #     which pins rustls ^0.22). Fixing needs a newer rustls major
+        #     version, which warp 0.3's TLS support doesn't support.
+        # Every one of these is a migration off warp 0.3 to a newer major
+        # (hyper 1.x-based) release; file/track that separately rather than
+        # papering over it here.
+        run: >-
+          cargo audit
+          --ignore RUSTSEC-2026-0258
+          --ignore RUSTSEC-2026-0349
+          --ignore RUSTSEC-2026-0346
+          --ignore RUSTSEC-2026-0049
+          --ignore RUSTSEC-2026-0098
+          --ignore RUSTSEC-2026-0099
+          --ignore RUSTSEC-2026-0104
+          --ignore RUSTSEC-2026-0382

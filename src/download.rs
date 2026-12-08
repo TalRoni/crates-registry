@@ -140,7 +140,7 @@ async fn one_download(
             let text = http_res.text().await?;
             fs::write(
                 forbidden_path,
-                format!("Server returned {}: {}", status, &text),
+                format!("Server returned {}: {}", status, text),
             )?;
             return Err(DownloadError::NotFound {
                 status: status.as_u16(),
