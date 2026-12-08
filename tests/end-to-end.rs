@@ -184,7 +184,11 @@ async fn serve_registry() -> (JoinHandle<()>, tempfile::TempDir, SocketAddr, Str
         let path = path.to_owned();
         let addr = addr;
         let token_file = token_file.clone();
-        async move { serve(&path, listener, addr, &token_file, None).await.unwrap() }
+        async move {
+            serve(&path, listener, addr, &token_file, None)
+                .await
+                .unwrap()
+        }
     };
     let handle = spawn(server());
 
