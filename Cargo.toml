@@ -28,7 +28,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "env-filter",
     "fmt",
 ] }
-warp = "0.3"
+warp = { version = "0.3", features = ["tls"] }
 reqwest = "0.11"
 indicatif = "0.17"
 log = "0.4"
