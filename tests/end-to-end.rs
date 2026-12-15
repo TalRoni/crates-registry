@@ -385,13 +385,16 @@ async fn get_filesystem() {
     test_publish_and_consume(Locator::Path(root.path().join("index")), &token).await
 }
 
-/// `GET /me` should render the live token page. Per maintainer decision
-/// this endpoint is intentionally unauthenticated (the whole server is
-/// expected to run behind a VPN / network-level access control instead),
-/// so a plain request without any `Authorization` header must succeed
-/// and the body must contain the current token.
+/// `GET /me` is intentionally unauthenticated (the server is expected to
+/// run behind a VPN / network-level access control, and first-time setup
+/// must not require already knowing the token), so a plain request without
+/// any `Authorization` header must succeed. Because it is unauthenticated,
+/// the body must NOT contain the shared token (#41) — otherwise the token
+/// guarding publish / load-pack-file would be readable by anyone who can
+/// reach the port. It must still carry the cargo config snippet and tell
+/// the user where to obtain the token.
 #[tokio::test]
-async fn me_endpoint_returns_current_token() {
+async fn me_endpoint_does_not_leak_token() {
     let (_handle, _reg_root, addr, token) = serve_registry().await;
 
     let client = reqwest::Client::new();
@@ -404,8 +407,16 @@ async fn me_endpoint_returns_current_token() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("failed to read /me body");
     assert!(
-        body.contains(&token),
-        "expected /me body to contain the current token"
+        !body.contains(&token),
+        "unauthenticated /me body must not contain the shared token"
+    );
+    assert!(
+        body.contains(&format!("index = \"http://{}/git/index\"", addr)),
+        "expected /me body to contain the cargo registry config snippet"
+    );
+    assert!(
+        body.contains("token.txt") && body.contains("REGISTRY_TOKEN"),
+        "expected /me body to explain where to obtain the token"
     );
 }
 
