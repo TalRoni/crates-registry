@@ -4,7 +4,8 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Result as FmtResult;
 use std::fs::create_dir_all;
-use std::fs::OpenOptions;
+use std::fs::File;
+use std::io::ErrorKind;
 use std::io::Write as _;
 use std::mem::size_of;
 use std::ops::Deref as _;
@@ -304,9 +305,94 @@ fn version_already_published(entries: &Entries, name: &str, vers: &str) -> bool 
         .any(|existing| existing.name == name && existing.vers == vers)
 }
 
+/// Atomically replace the file at `path` with `data`.
+///
+/// The data is written in full (`write_all`) to a temporary file in the
+/// same directory, flushed to disk, and then renamed over `path`, so
+/// readers never observe a partially written file (see issue #43).
+fn write_file_atomically(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    let mut builder = tempfile::Builder::new();
+    // `NamedTempFile` defaults to mode 0600; use the same mode a plain
+    // `File::create` would (0666 minus umask), as before issue #43.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder
+        .tempfile_in(dir)
+        .with_context(|| format!("failed to create temporary file in {}", dir.display()))?;
+    tmp.write_all(data)
+        .with_context(|| format!("failed to write temporary file for {}", path.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("failed to sync temporary file for {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("failed to move temporary file to {}", path.display()))?;
+    // Best effort: also persist the rename itself.
+    if let Ok(dir) = File::open(dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Best effort: remove `dir` and its ancestors below `root` as long as
+/// they are empty (`remove_dir` refuses to remove non-empty ones).
+fn remove_empty_dirs(dir: &Path, root: &Path) {
+    let mut dir = Some(dir);
+    while let Some(current) = dir.filter(|d| d.starts_with(root) && *d != root) {
+        if std::fs::remove_dir(current).is_err() {
+            break;
+        }
+        dir = current.parent();
+    }
+}
+
+/// Undo the file system changes of a failed publish: restore the crate's
+/// index file to `previous_index` (or remove it if it did not exist
+/// before) and, if this publish wrote it, remove the crate file. Failures
+/// are logged, as there is nothing better to do with them at this point.
+fn rollback_publish(
+    crate_meta_path: &Path,
+    previous_index: Option<&str>,
+    crate_file_path: Option<&Path>,
+) {
+    let result = match previous_index {
+        Some(previous) => write_file_atomically(crate_meta_path, previous.as_bytes()),
+        None => match std::fs::remove_file(crate_meta_path) {
+            Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        },
+    };
+    if let Err(err) = result {
+        warn!(
+            "failed to restore index file {} during rollback: {:#}",
+            crate_meta_path.display(),
+            err
+        );
+    }
+
+    if let Some(crate_file_path) = crate_file_path {
+        match std::fs::remove_file(crate_file_path) {
+            Err(err) if err.kind() != ErrorKind::NotFound => warn!(
+                "failed to remove crate file {} during rollback: {}",
+                crate_file_path.display(),
+                err
+            ),
+            _ => (),
+        }
+    }
+}
+
 /// PUT handler for the `/api/v1/crates/new` endpoint.
-// TODO: We may want to rollback earlier changes if we error out
-//       somewhere in the middle.
+///
+/// The read-check-write-commit sequence runs under the index's publish
+/// lock, and on failure all file system changes are rolled back (see
+/// issue #43).
 // Note that in here we leak paths in errors. Right now that's by
 // design, but if we ever were to change our security model and assume
 // bad-faith actors attempting to publish and do other things, that may
@@ -336,10 +422,6 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
         crate_vers
     );
 
-    let crate_meta_dir = index.root().join(crate_path(&crate_name));
-    create_dir_all(&crate_meta_dir)
-        .with_context(|| format!("failed to create directory {}", crate_meta_dir.display()))?;
-
     let crate_length = parse_u32(&mut body)
         .context("failed to read crate length")?
         .try_into()
@@ -347,71 +429,139 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
 
     // TODO: We may want to sanitize `metadata.vers` somewhat.
     let data = read_crate(&mut body, crate_length).context("failed to read crate data")?;
-    let crate_meta_path = crate_meta_dir.join(&crate_name);
     let entry = Entry::from((metadata, data.deref()));
-
-    if crate_meta_path.exists() {
-        let mut entries: Entries = std::fs::read_to_string(&crate_meta_path)?.try_into()?;
-
-        // Reject republishing an already-uploaded version outright. Note
-        // that `Entries` is a set keyed on *all* fields of `Entry`
-        // (including `cksum`), not just `name`+`vers`. Relying on
-        // `entries.insert(entry)` alone to detect "already published" is
-        // therefore wrong in two ways: (1) an identical re-upload (same
-        // cksum) makes `insert` return `false`, which used to be treated
-        // as a silent, no-op success (see issue #35); and (2) a
-        // same-version-but-different-content re-upload (different
-        // cksum) makes `insert` return `true`, silently adding a second,
-        // divergent `Entry` for the same `name`+`vers` into the index.
-        // Real cargo registries treat *any* republish of an existing
-        // version as an error, regardless of whether the content
-        // changed, so check for an existing `name`+`vers` match
-        // explicitly before touching the index or crate file at all.
-        ensure!(
-            !version_already_published(&entries, &crate_name, &crate_vers),
-            "crate version {} of crate {} is already uploaded",
-            crate_vers,
-            crate_name
-        );
-
-        entries.insert(entry);
-        std::fs::write(&crate_meta_path, TryInto::<String>::try_into(entries)?)?;
-    } else {
-        std::fs::write(&crate_meta_path, to_string(&entry)?)?;
-    }
-
-    let crate_file_name = crate_file_name(&crate_name, &crate_vers);
-    let crate_dir = crates_folder.join(crate_path(&crate_name));
-    create_dir_all(&crate_dir)
-        .with_context(|| format!("failed to create directory {}", crate_dir.display()))?;
-
-    let crate_path = crate_dir.join(crate_file_name);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&crate_path)
-        .with_context(|| format!("failed to create crate file {}", crate_path.display()))?;
-
-    file.write(&data)
-        .with_context(|| format!("failed to write to crate file {}", crate_path.display()))?;
-
-    index
-        .add_and_commit(
-            vec![&crate_meta_path],
-            &format!("Add {} in version {}", crate_name, crate_vers),
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "failed to add {} and commit to git repository",
-                crate_meta_path.display()
-            )
-        })?;
 
     if !body.is_empty() {
         warn!("body has {} bytes left", body.len());
     }
+
+    // Run the actual store on its own task: if the client disconnects,
+    // warp drops this future, and we must not be cancelled half-way
+    // between writing the index file and committing it (or rolling back).
+    let crates_folder = crates_folder.to_path_buf();
+    tokio::spawn(store_crate(
+        index,
+        crates_folder,
+        crate_name,
+        crate_vers,
+        entry,
+        data,
+    ))
+    .await
+    .context("publish task failed")?
+}
+
+/// Store a validated crate: update its index file, write the crate file,
+/// and commit, all under the index's publish lock and with rollback on
+/// failure (see issue #43).
+async fn store_crate(
+    index: Arc<Index>,
+    crates_folder: PathBuf,
+    crate_name: String,
+    crate_vers: String,
+    entry: Entry,
+    data: Bytes,
+) -> Result<()> {
+    let crate_meta_dir = index.root().join(crate_path(&crate_name));
+    let crate_meta_path = crate_meta_dir.join(&crate_name);
+    let crate_dir = crates_folder.join(crate_path(&crate_name));
+    let crate_file_path = crate_dir.join(crate_file_name(&crate_name, &crate_vers));
+
+    // Everything from reading the index file up to the git commit must
+    // happen under the publish lock; otherwise concurrent publishes of
+    // the same crate can lose each other's index updates and race the
+    // duplicate-version check (issue #43).
+    let _publish_guard = index.lock_publish().await;
+
+    let previous_index = match std::fs::read_to_string(&crate_meta_path) {
+        Ok(contents) => Some(contents),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read {}", crate_meta_path.display()))
+        }
+    };
+
+    let new_index = match &previous_index {
+        Some(previous) => {
+            let mut entries: Entries = previous.clone().try_into()?;
+
+            // Reject republishing an already-uploaded version outright. Note
+            // that `Entries` is a set keyed on *all* fields of `Entry`
+            // (including `cksum`), not just `name`+`vers`. Relying on
+            // `entries.insert(entry)` alone to detect "already published" is
+            // therefore wrong in two ways: (1) an identical re-upload (same
+            // cksum) makes `insert` return `false`, which used to be treated
+            // as a silent, no-op success (see issue #35); and (2) a
+            // same-version-but-different-content re-upload (different
+            // cksum) makes `insert` return `true`, silently adding a second,
+            // divergent `Entry` for the same `name`+`vers` into the index.
+            // Real cargo registries treat *any* republish of an existing
+            // version as an error, regardless of whether the content
+            // changed, so check for an existing `name`+`vers` match
+            // explicitly before touching the index or crate file at all.
+            ensure!(
+                !version_already_published(&entries, &crate_name, &crate_vers),
+                "crate version {} of crate {} is already uploaded",
+                crate_vers,
+                crate_name
+            );
+
+            entries.insert(entry);
+            TryInto::<String>::try_into(entries)?
+        }
+        None => to_string(&entry)?,
+    };
+
+    create_dir_all(&crate_meta_dir)
+        .with_context(|| format!("failed to create directory {}", crate_meta_dir.display()))?;
+    create_dir_all(&crate_dir)
+        .with_context(|| format!("failed to create directory {}", crate_dir.display()))?;
+
+    // Put the crate file in place first, so that the index never refers
+    // to a missing or partially written crate. Done on the blocking pool
+    // because it includes an fsync of up to the full body size.
+    let crate_write = {
+        let target = crate_file_path.clone();
+        tokio::task::spawn_blocking(move || write_file_atomically(&target, &data))
+            .await
+            .context("crate file write task failed")
+            .and_then(|result| result)
+            .with_context(|| format!("failed to write crate file {}", crate_file_path.display()))
+    };
+
+    let crate_written = crate_write.is_ok();
+    let result = match crate_write {
+        Ok(()) => match write_file_atomically(&crate_meta_path, new_index.as_bytes()) {
+            Ok(()) => index
+                .add_and_commit(
+                    vec![&crate_meta_path],
+                    &format!("Add {} in version {}", crate_name, crate_vers),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to add {} and commit to git repository",
+                        crate_meta_path.display()
+                    )
+                }),
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    };
+
+    if let Err(err) = result {
+        rollback_publish(
+            &crate_meta_path,
+            previous_index.as_deref(),
+            crate_written.then_some(crate_file_path.as_path()),
+        );
+        // Don't leave behind directories created just for this publish.
+        remove_empty_dirs(&crate_meta_dir, index.root());
+        remove_empty_dirs(&crate_dir, &crates_folder);
+        return Err(err);
+    }
+
     Ok(())
 }
 
@@ -592,5 +742,321 @@ mod tests {
              second divergent entry -- this is exactly why publish_crate \
              must check version_already_published BEFORE calling insert"
         );
+    }
+
+    // Regression tests for issue #43: publishes must be serialized,
+    // atomic, and rolled back on failure.
+
+    use std::fs::read_dir;
+    use std::fs::read_to_string;
+
+    use git2::Repository;
+    use tempfile::tempdir;
+    use tempfile::TempDir;
+
+    /// Build a `/api/v1/crates/new` request body for `name`@`vers` with
+    /// the given crate `data`.
+    fn publish_body(name: &str, vers: &str, data: &[u8]) -> Bytes {
+        let json = serde_json::json!({
+            "name": name,
+            "vers": vers,
+            "deps": [],
+            "features": {},
+            "authors": [],
+            "keywords": [],
+            "categories": [],
+            "badges": {},
+        })
+        .to_string();
+        let mut body = Vec::new();
+        body.extend_from_slice(&(json.len() as u32).to_ne_bytes());
+        body.extend_from_slice(json.as_bytes());
+        body.extend_from_slice(&(data.len() as u32).to_ne_bytes());
+        body.extend_from_slice(data);
+        Bytes::from(body)
+    }
+
+    struct Registry {
+        _root: TempDir,
+        index: Arc<Index>,
+        crates: PathBuf,
+    }
+
+    impl Registry {
+        async fn new() -> Self {
+            let root = tempdir().unwrap();
+            let addr = "127.0.0.1:0".parse().unwrap();
+            let index = Arc::new(Index::new(root.path().join("index"), &addr).await.unwrap());
+            let crates = root.path().join("crates");
+            Self {
+                _root: root,
+                index,
+                crates,
+            }
+        }
+
+        async fn publish(&self, name: &str, vers: &str, data: &[u8]) -> Result<()> {
+            publish_crate(
+                publish_body(name, vers, data),
+                self.index.clone(),
+                &self.crates,
+            )
+            .await
+        }
+
+        fn index_file(&self, name: &str) -> PathBuf {
+            self.index.root().join(crate_path(name)).join(name)
+        }
+
+        fn crate_file(&self, name: &str, vers: &str) -> PathBuf {
+            self.crates
+                .join(crate_path(name))
+                .join(crate_file_name(name, vers))
+        }
+
+        fn versions(&self, name: &str) -> Vec<String> {
+            let entries: Entries = read_to_string(self.index_file(name))
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let mut versions = entries.iter().map(|e| e.vers.clone()).collect::<Vec<_>>();
+            versions.sort();
+            versions
+        }
+
+        fn head(&self) -> git2::Oid {
+            Repository::open(self.index.root())
+                .unwrap()
+                .head()
+                .unwrap()
+                .target()
+                .unwrap()
+        }
+
+        /// Contents of `path` (relative to the index root) in the `HEAD`
+        /// commit, if present.
+        fn committed(&self, path: &Path) -> Option<String> {
+            let repo = Repository::open(self.index.root()).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = tree.get_path(path).ok()?;
+            let blob = repo.find_blob(entry.id()).unwrap();
+            Some(String::from_utf8(blob.content().to_vec()).unwrap())
+        }
+
+        /// Names of all files in `dir` (empty if it does not exist).
+        fn files_in(dir: &Path) -> Vec<String> {
+            let mut names = read_dir(dir)
+                .map(|it| {
+                    it.map(|e| e.unwrap().file_name().into_string().unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_publishes_of_different_versions_are_all_kept() {
+        const N: usize = 16;
+        let registry = Arc::new(Registry::new().await);
+
+        let tasks = (0..N)
+            .map(|i| {
+                let registry = registry.clone();
+                tokio::spawn(async move {
+                    let vers = format!("1.0.{}", i);
+                    let data = format!("crate data {}", i);
+                    registry.publish("racy", &vers, data.as_bytes()).await
+                })
+            })
+            .collect::<Vec<_>>();
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        let mut expected = (0..N).map(|i| format!("1.0.{}", i)).collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(registry.versions("racy"), expected);
+
+        for i in 0..N {
+            let vers = format!("1.0.{}", i);
+            let data = std::fs::read(registry.crate_file("racy", &vers)).unwrap();
+            assert_eq!(data, format!("crate data {}", i).as_bytes());
+        }
+
+        // The committed index file must match the working copy.
+        let committed = registry
+            .committed(&crate_path("racy").join("racy"))
+            .unwrap();
+        assert_eq!(
+            committed,
+            read_to_string(registry.index_file("racy")).unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_publishes_of_same_version_admit_exactly_one() {
+        const N: usize = 16;
+        let registry = Arc::new(Registry::new().await);
+
+        let tasks = (0..N)
+            .map(|i| {
+                let registry = registry.clone();
+                tokio::spawn(async move {
+                    let data = format!("crate data {}", i);
+                    (i, registry.publish("dup", "1.0.0", data.as_bytes()).await)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut winners = Vec::new();
+        for task in tasks {
+            let (i, result) = task.await.unwrap();
+            match result {
+                Ok(()) => winners.push(i),
+                Err(err) => assert_eq!(
+                    err.to_string(),
+                    "crate version 1.0.0 of crate dup is already uploaded"
+                ),
+            }
+        }
+        assert_eq!(winners.len(), 1, "exactly one publish must succeed");
+
+        assert_eq!(registry.versions("dup"), vec!["1.0.0".to_string()]);
+        let data = std::fs::read(registry.crate_file("dup", "1.0.0")).unwrap();
+        assert_eq!(data, format!("crate data {}", winners[0]).as_bytes());
+    }
+
+    #[tokio::test]
+    async fn failed_crate_write_leaves_index_and_crate_dir_unchanged() {
+        let registry = Registry::new().await;
+        registry.publish("broken", "1.0.0", b"v1").await.unwrap();
+
+        let index_before = read_to_string(registry.index_file("broken")).unwrap();
+        let head_before = registry.head();
+        let crate_dir = registry.crates.join(crate_path("broken"));
+
+        // Make the final rename of the crate file fail by occupying its
+        // path with a directory.
+        let blocker = registry.crate_file("broken", "2.0.0");
+        std::fs::create_dir(&blocker).unwrap();
+        let files_before = Registry::files_in(&crate_dir);
+
+        let err = registry
+            .publish("broken", "2.0.0", b"v2")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("failed to write crate file"),
+            "{:#}",
+            err
+        );
+
+        assert_eq!(
+            read_to_string(registry.index_file("broken")).unwrap(),
+            index_before
+        );
+        assert_eq!(registry.head(), head_before);
+        // No temporary or partial files left behind.
+        assert_eq!(Registry::files_in(&crate_dir), files_before);
+        let meta_dir = registry.index.root().join(crate_path("broken"));
+        assert_eq!(Registry::files_in(&meta_dir), vec!["broken".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn failed_commit_rolls_back_index_and_crate_file() {
+        let registry = Registry::new().await;
+        registry
+            .publish("commitfail", "1.0.0", b"v1")
+            .await
+            .unwrap();
+
+        let index_before = read_to_string(registry.index_file("commitfail")).unwrap();
+        let head_before = registry.head();
+        let crate_dir = registry.crates.join(crate_path("commitfail"));
+        let files_before = Registry::files_in(&crate_dir);
+
+        // A stale lock file makes writing the git index (and so the
+        // commit) fail.
+        let lock = registry.index.root().join(".git").join("index.lock");
+        std::fs::write(&lock, b"").unwrap();
+
+        let err = registry
+            .publish("commitfail", "2.0.0", b"v2")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("commit to git repository"),
+            "{:#}",
+            err
+        );
+
+        assert_eq!(
+            read_to_string(registry.index_file("commitfail")).unwrap(),
+            index_before
+        );
+        assert_eq!(registry.head(), head_before);
+        assert_eq!(Registry::files_in(&crate_dir), files_before);
+        assert!(!registry.crate_file("commitfail", "2.0.0").exists());
+
+        // Same for a brand new crate: its index file must disappear again.
+        let err = registry.publish("fresh", "0.1.0", b"x").await.unwrap_err();
+        assert!(format!("{:#}", err).contains("commit to git repository"));
+        assert!(!registry.index_file("fresh").exists());
+        assert!(!registry.crate_file("fresh", "0.1.0").exists());
+        // The directories created for it are cleaned up as well.
+        assert!(!registry.index.root().join("fr").exists());
+        assert!(!registry.crates.join("fr").exists());
+
+        // Once the failure is gone, the failed staging must not leak into
+        // the next commit, and the version can be published again.
+        std::fs::remove_file(&lock).unwrap();
+        registry.publish("other", "1.0.0", b"o").await.unwrap();
+        assert_eq!(
+            registry.committed(&crate_path("commitfail").join("commitfail")),
+            Some(index_before)
+        );
+        assert_eq!(registry.committed(&crate_path("fresh").join("fresh")), None);
+
+        registry
+            .publish("commitfail", "2.0.0", b"v2")
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.versions("commitfail"),
+            vec!["1.0.0".to_string(), "2.0.0".to_string()]
+        );
+        assert_eq!(
+            std::fs::read(registry.crate_file("commitfail", "2.0.0")).unwrap(),
+            b"v2"
+        );
+    }
+
+    #[test]
+    fn write_file_atomically_replaces_content() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("file");
+        write_file_atomically(&path, b"first, longer content").unwrap();
+        write_file_atomically(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert_eq!(Registry::files_in(dir.path()), vec!["file".to_string()]);
+    }
+
+    /// Atomically written files must get the usual permissions (like
+    /// `File::create`), not `NamedTempFile`'s default 0600.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomically_uses_default_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let reference = dir.path().join("reference");
+        File::create(&reference).unwrap();
+        let path = dir.path().join("file");
+        write_file_atomically(&path, b"data").unwrap();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), mode(&reference));
     }
 }

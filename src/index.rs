@@ -38,6 +38,7 @@ use serde::Serialize;
 use serde_json::from_reader;
 use serde_json::to_writer_pretty;
 use tokio::sync::Mutex;
+use tokio::sync::MutexGuard;
 use warp::http;
 use warp::path::Tail;
 
@@ -151,6 +152,15 @@ pub struct Index {
     root: PathBuf,
     /// The git repository inside the index.
     repository: Mutex<Repository>,
+    /// Lock serializing crate publishes against this index.
+    ///
+    /// Publishing is a read-modify-write of a crate's index file followed
+    /// by writing the `.crate` file and a git commit. The `repository`
+    /// mutex above only covers the commit itself, so without this lock
+    /// two concurrent publishes of the same crate could both read the old
+    /// index file and the later write would drop the other's version (and
+    /// the duplicate-version check would be racy). See issue #43.
+    publish_lock: Mutex<()>,
 }
 
 impl Index {
@@ -189,6 +199,7 @@ impl Index {
         let mut index = Index {
             root,
             repository: Mutex::new(repository),
+            publish_lock: Mutex::new(()),
         };
         index.ensure_has_commit().await?;
         index.ensure_config(addr).await?;
@@ -197,18 +208,27 @@ impl Index {
         Ok(index)
     }
 
+    /// Acquire the lock serializing publishes to this index (see
+    /// `publish_lock`). Hold the returned guard for the whole
+    /// read-check-write-commit sequence of a publish.
+    pub(crate) async fn lock_publish(&self) -> MutexGuard<'_, ()> {
+        self.publish_lock.lock().await
+    }
+
+    /// Stage `files` and create a commit with them.
+    ///
+    /// If this fails before the commit is created, any staging done for
+    /// `files` is discarded again (best effort), so that a later commit
+    /// does not pick up changes from a failed one. Once the commit has
+    /// been created this always returns `Ok`.
     pub async fn add_and_commit(
         &self,
         files: impl IntoIterator<Item = impl AsRef<Path>>,
         message: &str,
     ) -> Result<()> {
         let repository = self.repository.lock().await;
-        let refname = "HEAD";
-        let signature = Signature::now("CrateRegistry", "crates@registry")?;
 
-        let mut index = repository
-            .index()
-            .context("failed to retrieve git repository index")?;
+        let mut relative_paths = Vec::new();
         for file in files {
             let file: &Path = file.as_ref();
             let relative_path = if !file.is_relative() {
@@ -222,6 +242,36 @@ impl Index {
             } else {
                 file
             };
+            relative_paths.push(relative_path.to_path_buf());
+        }
+
+        if let Err(err) = Self::stage_and_commit(&repository, &relative_paths, message) {
+            Self::discard_staged(&repository, &relative_paths);
+            return Err(err);
+        }
+
+        // The commit exists at this point, so the change is durable and
+        // must not be reported (or rolled back) as a failure. The info
+        // for "dumb" HTTP serving is refreshed again on the next commit
+        // and on startup.
+        if let Err(err) = self.update_server_info() {
+            warn!("failed to update git server info after commit: {:#}", err);
+        }
+        Ok(())
+    }
+
+    fn stage_and_commit(
+        repository: &Repository,
+        relative_paths: &[PathBuf],
+        message: &str,
+    ) -> Result<()> {
+        let refname = "HEAD";
+        let signature = Signature::now("CrateRegistry", "crates@registry")?;
+
+        let mut index = repository
+            .index()
+            .context("failed to retrieve git repository index")?;
+        for relative_path in relative_paths {
             index
                 .add_path(relative_path)
                 .context("failed to add file to git index")?;
@@ -261,9 +311,29 @@ impl Index {
             )
         }
         .context("failed to create git commit")?;
-
-        self.update_server_info()?;
         Ok(())
+    }
+
+    /// Best-effort undo of any staging of `relative_paths` after a failed
+    /// commit: drop in-memory changes to the git index and reset the
+    /// paths' index entries to `HEAD`.
+    fn discard_staged(repository: &Repository, relative_paths: &[PathBuf]) {
+        if relative_paths.is_empty() {
+            return;
+        }
+        match repository.index() {
+            Ok(mut index) => {
+                if let Err(err) = index.read(true) {
+                    warn!("failed to reload git index after failed commit: {}", err);
+                }
+            }
+            Err(err) => warn!("failed to retrieve git index after failed commit: {}", err),
+        }
+        if let Ok(head) = repository.head().and_then(|head| head.peel_to_commit()) {
+            if let Err(err) = repository.reset_default(Some(head.as_object()), relative_paths) {
+                warn!("failed to unstage files after failed commit: {}", err);
+            }
+        }
     }
 
     /// Update information necessary for serving the repository in "dumb"
