@@ -135,17 +135,22 @@ Crates Registry uses a single shared bearer token, checked only on the
 handful of endpoints that mutate the registry (currently
 `PUT /api/v1/crates/new` for publishing and `PUT /api/load-pack-file`
 for loading a packed rust installation). Every other endpoint —
-including index/crate reads, rustup downloads, the web UI, and
-**`GET /me`, which displays the current shared token in plaintext** —
-has **no authentication at all**.
+including index/crate reads, rustup downloads, the web UI, and the
+`GET /me` onboarding page — has **no authentication at all**.
+
+`GET /me` shows the cargo registry config snippet and `cargo login`
+instructions, but deliberately does **not** display the token. Read it
+on the server host from the token file (`<root_registry>/token.txt` by
+default, or the path given to `serve --token-file`) or from the
+`REGISTRY_TOKEN` environment variable if the server was started with it,
+and share it with your users over a trusted channel. Clients log in with
+`cargo login --registry crates-registry` and paste `Bearer <token>`.
 
 There is no concept of per-user accounts, token revocation, rate
 limiting, or audit logging. Anyone who can reach the server over the
-network can:
-* read the live auth token from `GET /me`,
-* browse/download every crate and rustup artifact,
-* and, armed with that token, publish crates or overwrite the
-  registry's contents via the pack-loading endpoint.
+network can browse/download every crate and rustup artifact, and
+anyone who obtains the shared token can publish crates or overwrite the
+registry's contents via the pack-loading endpoint.
 
 Because of this, **you must run this server behind a VPN or other
 network-level access control** (e.g. a private network, SSH tunnel,

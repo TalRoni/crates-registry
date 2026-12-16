@@ -152,15 +152,17 @@ pub async fn serve(
             })?,
     );
 
-    // `GET /me`: shows the shared auth token plus a cargo config snippet,
-    // so a user can `cargo login` against this registry. Rendered as a
-    // human-friendly HTML page (not JSON) since it's meant to be opened in
-    // a browser, and carries a prominent security warning given this is a
-    // single shared, non-revocable, VPN-trust token.
-    let me_token = token.clone();
+    // `GET /me`: onboarding page with the cargo config snippet and
+    // instructions for obtaining the shared token so a user can
+    // `cargo login` against this registry. It stays unauthenticated (so
+    // first-time setup needs no token), and for that reason it must NEVER
+    // render the token itself: doing so would hand the only credential
+    // guarding publish / load-pack-file to anyone who can reach the port
+    // (see #41). The token is read from the token file / env var on the
+    // server host instead.
     let me = warp::path("me")
         .and(warp::get())
-        .map(move || warp::reply::html(me_page(&server_addr, &me_token)));
+        .map(move || warp::reply::html(me_page(&server_addr)));
 
     let path_for_git = index_folder.to_path_buf();
     // Serve git client requests to /git/index
@@ -334,9 +336,12 @@ pub async fn serve(
     Ok(())
 }
 
-/// Render the `GET /me` HTML page: current token, a cargo config snippet
-/// and a mandatory security warning.
-fn me_page(server_addr: &SocketAddr, token: &str) -> String {
+/// Render the `GET /me` HTML page: a cargo config snippet, instructions
+/// for obtaining the shared token, and a mandatory security warning.
+///
+/// Deliberately takes no token argument: this page is served without
+/// authentication, so it must not be able to leak the secret (#41).
+fn me_page(server_addr: &SocketAddr) -> String {
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -381,22 +386,25 @@ fn me_page(server_addr: &SocketAddr, token: &str) -> String {
 <strong>&#9888;&#65039; Security Notice</strong>
 This registry uses a single shared token for authentication &mdash; it is <strong>not</strong> a secure,
 production-grade auth system (no per-user accounts, no revocation, no rate limiting, no TLS enforcement
-by itself). Anyone who obtains this token can publish crates to this registry.
+by itself). Anyone who obtains the token can publish crates to this registry.
 <br><br>
 We strongly recommend running this server only behind a VPN or other network-level access control,
-and never exposing it directly to the public internet. Treat this token as equivalent to SSH access
+and never exposing it directly to the public internet. Treat the token as equivalent to SSH access
 to this registry &mdash; protect it accordingly.
 </div>
 
-<h2>Your token</h2>
-<div class="pre-wrap">
-<pre>Bearer {token}</pre>
-<button class="copy-btn" onclick="copyToClipboard(this)" aria-label="Copy to clipboard">
-  <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><rect x="3" y="3" width="12" height="12" rx="2"></rect></svg>
-  <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 12 9 18 20 6"></polyline></svg>
-  <span class="copied-label" aria-hidden="true">Copied!</span>
-</button>
-</div>
+<h2>Getting the token</h2>
+<p>For security, this page does <strong>not</strong> display the token. Ask the registry
+administrator for it. Administrators can read it on the server host from:</p>
+<ul>
+<li>the token file &mdash; <code>&lt;root_registry&gt;/token.txt</code> by default, or the path passed
+to <code>serve --token-file</code>; or</li>
+<li>the <code>REGISTRY_TOKEN</code> environment variable, if the server was started with it set
+to a non-empty value (it then overrides the token file, which is left untouched).</li>
+</ul>
+<p>When logging in, use the value <code>Bearer &lt;token&gt;</code> (the word <code>Bearer</code>,
+a space, then the token), since Cargo sends the stored value verbatim as the
+<code>Authorization</code> header.</p>
 
 <h2>Cargo configuration</h2>
 <p>First, register this registry's index with Cargo (there's no <code>cargo</code> command for
@@ -421,7 +429,7 @@ index = "http://{addr}/git/index"</pre>
   <span class="copied-label" aria-hidden="true">Copied!</span>
 </button>
 </div>
-<p>and pasting the value above when prompted. This lets Cargo write
+<p>and pasting <code>Bearer &lt;token&gt;</code> when prompted. This lets Cargo write
 <code>~/.cargo/credentials.toml</code> itself with the correct permissions, instead of you
 hand-editing that file.</p>
 
@@ -454,7 +462,6 @@ function copyToClipboard(button) {{
 </body>
 </html>
 "#,
-        token = token,
         addr = server_addr,
     )
 }
