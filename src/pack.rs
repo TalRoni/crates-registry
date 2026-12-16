@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -38,7 +38,8 @@ pub async fn pack(pack_args: PackArgs) -> Result<()> {
     Ok(())
 }
 
-/// Serializes unpacks within this process, so two concurrent
+/// Serializes unpacks within this process (a concurrent `unpack` CLI run
+/// against the same root as a running server is not covered), so two concurrent
 /// `/api/load-pack-file` uploads can't interleave their validate/commit
 /// phases (e.g. both deciding a file is "new" and both moving it in).
 static UNPACK_LOCK: Mutex<()> = Mutex::new(());
@@ -84,17 +85,76 @@ fn is_history_file(rel: &Path) -> bool {
 }
 
 /// Files that point at the "current" release rather than belonging to one
-/// toolchain version: top-level channel manifests in `dist/`
-/// (`dist/channel-rust-stable.toml`, `dist/channel-rust-1.72.toml`, ...),
-/// `rustup/release-stable.toml` and the `rustup/dist/<platform>/rustup-init`
-/// copies. Everything else, notably `dist/<date>/...` and
-/// `rustup/archive/<version>/...`, belongs to exactly one version and is
-/// immutable once unpacked.
+/// toolchain version: the moving channel manifests
+/// `dist/channel-rust-{stable,beta,nightly}.toml` and
+/// `dist/channel-rust-<major>.<minor>.toml` (upstream re-points e.g. `1.72`
+/// from 1.72.0 to 1.72.1), their `.sha256` files, `rustup/release-stable.toml`
+/// and the `rustup/dist/<platform>/rustup-init` copies. Everything else,
+/// including the fully pinned `dist/channel-rust-<x.y.z>.toml`,
+/// `dist/<date>/...` and `rustup/archive/<version>/...`, belongs to exactly
+/// one version and is immutable once unpacked.
 fn is_pointer_file(rel: &Path) -> bool {
     let parts: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
-    matches!(parts.as_slice(), ["dist", _])
-        || parts.as_slice() == ["rustup", "release-stable.toml"]
-        || matches!(parts.as_slice(), ["rustup", "dist", ..])
+    match parts.as_slice() {
+        ["dist", name] => {
+            let name = name.strip_suffix(".sha256").unwrap_or(name);
+            let Some(channel) = name
+                .strip_prefix("channel-rust-")
+                .and_then(|n| n.strip_suffix(".toml"))
+            else {
+                return false;
+            };
+            matches!(channel, "stable" | "beta" | "nightly") || is_major_minor(channel)
+        }
+        ["rustup", "release-stable.toml"] => true,
+        ["rustup", "dist", ..] => true,
+        _ => false,
+    }
+}
+
+/// `1.72` (but not `1.72.0`).
+fn is_major_minor(channel: &str) -> bool {
+    let parts: Vec<&str> = channel.split('.').collect();
+    parts.len() == 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Only these areas of the registry root may be written by an unpack; the
+/// rest of the root (`index/`, `crates/`, `token.txt`, ...) is off limits.
+fn is_allowed_pack_path(rel: &Path) -> bool {
+    is_history_file(rel) || rel.starts_with("dist") || rel.starts_with("rustup")
+}
+
+/// Every existing ancestor of `rel` inside `root` must be a real directory
+/// (not a file or symlink), and an existing `rel` must be a regular file;
+/// otherwise the commit would fail halfway through.
+fn check_destination(root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    for (i, component) in components.iter().enumerate() {
+        cur.push(component);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let is_last = i + 1 == components.len();
+        let ok = if is_last {
+            meta.file_type().is_file()
+        } else {
+            meta.file_type().is_dir()
+        };
+        if !ok {
+            bail!(
+                "cannot unpack {}: {} already exists in the registry with a different type",
+                rel.display(),
+                cur.strip_prefix(root)?.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Byte-for-byte comparison without loading (possibly very large)
@@ -174,15 +234,44 @@ fn write_atomic(dest: &Path, contents: &str) -> Result<()> {
     let mut tmp = tempfile::Builder::new().prefix(".tmp-").tempfile_in(dir)?;
     tmp.write_all(contents.as_bytes())?;
     tmp.as_file().sync_all()?;
+    // `tempfile` creates files as 0600; keep served files world-readable
+    // like the rest of the unpacked tree.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644))?;
+    }
     tmp.persist(dest)?;
     Ok(())
 }
 
-/// Move `src` (inside the staging dir) into `dst` (inside the registry).
-/// When `dst` doesn't exist yet the whole subtree, e.g. a brand-new
-/// `dist/<date>/` version folder, is moved in one rename. Otherwise only
-/// the files the plan marked `New`/`ReplacePointer` are moved;
-/// existing version files are never opened for writing.
+/// Move one staged file to `dst` in a single step. `rename` is atomic when
+/// staging and destination share a filesystem; if they don't (e.g.
+/// `root/dist` is a separate mount or a symlink to one), copy into a temp
+/// file next to `dst` and rename that instead, so `dst` still appears in a
+/// single step.
+fn move_file(src: &Path, dst: &Path) -> Result<()> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let dir = dst
+        .parent()
+        .ok_or_else(|| anyhow!("no parent for {}", dst.display()))?;
+    let mut tmp = tempfile::Builder::new().prefix(".tmp-").tempfile_in(dir)?;
+    io::copy(&mut File::open(src)?, tmp.as_file_mut())?;
+    tmp.as_file().sync_all()?;
+    tmp.as_file()
+        .set_permissions(fs::metadata(src)?.permissions())?;
+    tmp.persist(dst)?;
+    Ok(())
+}
+
+/// Move the immutable part of `rel` from staging into the registry. When the
+/// destination directory doesn't exist yet, e.g. a brand-new `dist/<date>/`
+/// version folder, the whole subtree is moved in one rename (unless it holds
+/// pointer files, which are committed last). Otherwise only files the plan
+/// marked `New` are moved; existing version files are never opened for
+/// writing.
 fn commit_tree(
     staging: &Path,
     rel: &Path,
@@ -193,8 +282,13 @@ fn commit_tree(
     let dst = root.join(rel);
     if src.is_dir() {
         if !dst.exists() {
-            fs::rename(&src, &dst)?;
-            return Ok(());
+            let holds_pointer = plan
+                .keys()
+                .any(|p| p.starts_with(rel) && is_pointer_file(p));
+            if !holds_pointer && fs::rename(&src, &dst).is_ok() {
+                return Ok(());
+            }
+            fs::create_dir_all(&dst)?;
         }
         for entry in fs::read_dir(&src)? {
             let child = rel.join(entry?.file_name());
@@ -202,10 +296,8 @@ fn commit_tree(
         }
         return Ok(());
     }
-    match plan.get(rel) {
-        Some(FileAction::New) | Some(FileAction::ReplacePointer) => fs::rename(&src, &dst)?,
-        // Identical files are left as they are; history files are merged separately.
-        Some(FileAction::Identical) | None => {}
+    if plan.get(rel) == Some(&FileAction::New) && !is_pointer_file(rel) {
+        move_file(&src, &dst)?;
     }
     Ok(())
 }
@@ -245,6 +337,13 @@ fn unpack_blocking(packed_file: &Path, root_registry: &Path) -> Result<()> {
     let mut new_version_files = 0usize;
     for rel in files {
         let dest = root_registry.join(&rel);
+        if !is_allowed_pack_path(&rel) {
+            bail!(
+                "pack file contains {}, outside of the toolchain areas (dist/, rustup/, mirror-*-history.toml)",
+                rel.display()
+            );
+        }
+        check_destination(root_registry, &rel)?;
         if is_history_file(&rel) {
             histories.push(rel);
             continue;
@@ -288,11 +387,28 @@ fn unpack_blocking(packed_file: &Path, root_registry: &Path) -> Result<()> {
         return Err(AlreadyPublished.into());
     }
 
-    // Commit: move files in first, then record them in the history files,
-    // so a history entry never refers to a file that isn't there yet.
+    // Commit in three passes so readers never see a reference to a file
+    // that isn't there yet: (1) immutable version files, (2) "latest"
+    // pointer files (sorted, so each manifest's `.sha256` follows it
+    // immediately), (3) history files.
     for entry in fs::read_dir(staging.path())? {
         let rel = PathBuf::from(entry?.file_name());
         commit_tree(staging.path(), &rel, root_registry, &plan)?;
+    }
+    let mut pointers: Vec<&PathBuf> = plan
+        .iter()
+        .filter(|(rel, action)| {
+            is_pointer_file(rel) && matches!(action, FileAction::New | FileAction::ReplacePointer)
+        })
+        .map(|(rel, _)| rel)
+        .collect();
+    pointers.sort();
+    for rel in pointers {
+        let dst = root_registry.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        move_file(&staging.path().join(rel), &dst)?;
     }
     for (dest, contents) in merged_histories {
         write_atomic(&dest, &contents)?;
@@ -347,7 +463,7 @@ mod tests {
             let tar_file = File::create(&pack_file_path).unwrap();
             let mut builder = tar::Builder::new(tar_file);
             builder
-                .append_path_with_name(&file_path, "hello.txt")
+                .append_path_with_name(&file_path, "dist/hello.txt")
                 .unwrap();
             builder.finish().unwrap();
         }
@@ -356,7 +472,7 @@ mod tests {
             .await
             .expect("unpack should succeed");
 
-        let extracted = dest_dir.path().join("hello.txt");
+        let extracted = dest_dir.path().join("dist/hello.txt");
         assert!(extracted.exists(), "expected extracted file to exist");
         let contents = fs::read_to_string(extracted).unwrap();
         assert_eq!(contents, "hello from unpack test");
@@ -615,6 +731,11 @@ mod tests {
         assert!(is_pointer_file(Path::new(
             "dist/channel-rust-1.72.toml.sha256"
         )));
+        assert!(is_pointer_file(Path::new("dist/channel-rust-nightly.toml")));
+        assert!(!is_pointer_file(Path::new("dist/channel-rust-1.70.0.toml")));
+        assert!(!is_pointer_file(Path::new(
+            "dist/channel-rust-1.70.0.toml.sha256"
+        )));
         assert!(is_pointer_file(Path::new("rustup/release-stable.toml")));
         assert!(is_pointer_file(Path::new(
             "rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
@@ -628,5 +749,109 @@ mod tests {
         )));
         assert!(is_history_file(Path::new(HISTORY)));
         assert!(!is_history_file(Path::new("dist/mirror-x-history.toml")));
+    }
+
+    #[tokio::test]
+    async fn changing_a_pinned_version_manifest_is_rejected() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        unpack(&x86_pack(work.path()), root.path()).await.unwrap();
+        let before = snapshot(root.path());
+
+        let pack = make_pack(
+            work.path(),
+            "manifest",
+            &[
+                (MANIFEST, "a DIFFERENT 1.70.0 manifest".into()),
+                (ARM, "arm cargo".into()),
+                (HISTORY, history_for(&[ARM])),
+            ],
+        );
+        let err = unpack(&pack, root.path()).await.unwrap_err();
+        let conflict = err
+            .downcast_ref::<AlreadyExistsConflict>()
+            .expect("expected AlreadyExistsConflict");
+        assert_eq!(conflict.0, vec![MANIFEST.to_string()]);
+        assert_eq!(snapshot(root.path()), before);
+    }
+
+    #[tokio::test]
+    async fn adding_platform_with_shared_rustup_files_is_accepted() {
+        // Real packs also carry rustup-init for the rustup version and the
+        // "latest" rustup pointers; a second platform pack shares some.
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let pack_files = |plat: &str, cargo: &str, cargo_body: &str| -> Vec<(String, String)> {
+            vec![
+                (
+                    "rustup/release-stable.toml".into(),
+                    "version = \"1.26.0\"\n".into(),
+                ),
+                (
+                    format!("rustup/archive/1.26.0/{plat}/rustup-init"),
+                    format!("init {plat}"),
+                ),
+                (
+                    format!("rustup/dist/{plat}/rustup-init"),
+                    format!("init {plat}"),
+                ),
+                (cargo.into(), cargo_body.into()),
+                (SRC.into(), "rust-src".into()),
+                (HISTORY.into(), history_for(&[cargo, SRC])),
+            ]
+        };
+        let a = pack_files("x86_64-unknown-linux-gnu", X86, "x86 cargo");
+        let b = pack_files("aarch64-unknown-linux-gnu", ARM, "arm cargo");
+        for (name, files) in [("a", &a), ("b", &b)] {
+            let refs: Vec<(&str, String)> =
+                files.iter().map(|(k, c)| (k.as_str(), c.clone())).collect();
+            unpack(&make_pack(work.path(), name, &refs), root.path())
+                .await
+                .unwrap();
+        }
+
+        for (rel, content) in a.iter().chain(b.iter()) {
+            if rel != HISTORY {
+                assert_eq!(&fs::read_to_string(root.path().join(rel)).unwrap(), content);
+            }
+        }
+        assert_eq!(history_files(root.path()).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn entries_outside_toolchain_areas_are_rejected() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let pack = make_pack(
+            work.path(),
+            "evil",
+            &[(X86, "x86".into()), ("index/fo/ob/foobar", "{}".into())],
+        );
+        let err = unpack(&pack, root.path()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("outside of the toolchain areas"),
+            "{err}"
+        );
+        assert!(!root.path().join(X86).exists());
+        assert!(!root.path().join("index").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_entries_are_rejected() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let src = work.path().join("sym-src");
+        fs::create_dir_all(src.join("dist")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", src.join("dist/link")).unwrap();
+        let pack = work.path().join("sym.tar");
+        let mut builder = tar::Builder::new(File::create(&pack).unwrap());
+        builder.follow_symlinks(false);
+        builder.append_dir_all(".", &src).unwrap();
+        builder.finish().unwrap();
+
+        let err = unpack(&pack, root.path()).await.unwrap_err();
+        assert!(err.to_string().contains("unsupported entry"), "{err}");
+        assert!(fs::symlink_metadata(root.path().join("dist/link")).is_err());
     }
 }
