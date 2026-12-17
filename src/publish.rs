@@ -785,8 +785,12 @@ mod tests {
     impl Registry {
         async fn new() -> Self {
             let root = tempdir().unwrap();
-            let addr = "127.0.0.1:0".parse().unwrap();
-            let index = Arc::new(Index::new(root.path().join("index"), &addr).await.unwrap());
+            let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let index = Arc::new(
+                Index::new(root.path().join("index"), &addr.into())
+                    .await
+                    .unwrap(),
+            );
             let crates = root.path().join("crates");
             Self {
                 _root: root,

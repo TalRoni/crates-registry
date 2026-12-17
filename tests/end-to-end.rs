@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tokio::spawn;
 use tokio::task::JoinHandle;
 
-use crates_registry::{load_or_generate_token, serve};
+use crates_registry::{load_or_generate_token, serve, PublicUrl};
 
 const REGISTRY: &str = "e2e-test-registry";
 
@@ -418,6 +418,47 @@ async fn me_endpoint_does_not_leak_token() {
         body.contains("token.txt") && body.contains("REGISTRY_TOKEN"),
         "expected /me body to explain where to obtain the token"
     );
+}
+
+/// With `--public-url`, the served index' `config.json` and the `/me`
+/// snippet advertise that origin instead of `http://<server-addr>` (#46).
+#[tokio::test]
+async fn public_url_is_advertised_in_config_and_me() {
+    let root = tempdir().unwrap();
+    let path = root.path().to_owned();
+    let listener = get_listener_in_available_port().await;
+    let addr = listener.local_addr().unwrap();
+    let token_file = path.join("token.txt");
+    let public_url: PublicUrl = "https://crates.example.org".parse().unwrap();
+
+    let server_path = path.clone();
+    let _handle = spawn(async move {
+        serve(&server_path, listener, public_url, &token_file, None)
+            .await
+            .unwrap()
+    });
+
+    // `/me` answering means `serve()` has finished creating the index
+    // (including `config.json`) and is accepting requests.
+    let client = reqwest::Client::new();
+    let body = client
+        .get(format!("http://{}/me", addr))
+        .send()
+        .await
+        .expect("failed to fetch /me")
+        .text()
+        .await
+        .unwrap();
+
+    let config = std::fs::read_to_string(path.join("index").join("config.json")).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(
+        config["dl"],
+        "https://crates.example.org/api/v1/crates/{crate}/{version}/download"
+    );
+    assert_eq!(config["api"], "https://crates.example.org");
+
+    assert!(body.contains(r#"index = "https://crates.example.org/git/index""#));
 }
 
 /// A missing or malformed `Authorization` header must be rejected (403)

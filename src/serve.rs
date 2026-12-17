@@ -21,6 +21,7 @@ use crate::auth::with_auth;
 use crate::auth::AuthError;
 use crate::index::handle_git;
 use crate::index::Index;
+use crate::public_url::PublicUrl;
 use crate::publish::crate_file_name;
 use crate::publish::crate_path;
 use crate::publish::is_valid_crate_name;
@@ -127,10 +128,11 @@ where
 pub async fn serve(
     root: &Path,
     binding: impl Into<ServerBinding>,
-    server_addr: SocketAddr,
+    public_url: impl Into<PublicUrl>,
     token_file: &Path,
     tls: Option<(PathBuf, PathBuf)>,
 ) -> Result<()> {
+    let public_url: PublicUrl = public_url.into();
     let token = Arc::new(load_or_generate_token(token_file).with_context(|| {
         format!(
             "failed to load/generate auth token from {}",
@@ -142,7 +144,7 @@ pub async fn serve(
     let crates_folder = Arc::new(root.join("crates"));
     let index_folder = root.join("index");
     let git_index = Arc::new(
-        Index::new(&index_folder, &server_addr)
+        Index::new(&index_folder, &public_url)
             .await
             .with_context(|| {
                 format!(
@@ -160,9 +162,10 @@ pub async fn serve(
     // guarding publish / load-pack-file to anyone who can reach the port
     // (see #41). The token is read from the token file / env var on the
     // server host instead.
+    let me_url = public_url.clone();
     let me = warp::path("me")
         .and(warp::get())
-        .map(move || warp::reply::html(me_page(&server_addr)));
+        .map(move || warp::reply::html(me_page(&me_url)));
 
     let path_for_git = index_folder.to_path_buf();
     // Serve git client requests to /git/index
@@ -341,7 +344,7 @@ pub async fn serve(
 ///
 /// Deliberately takes no token argument: this page is served without
 /// authentication, so it must not be able to leak the secret (#41).
-fn me_page(server_addr: &SocketAddr) -> String {
+fn me_page(public_url: &PublicUrl) -> String {
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -412,7 +415,7 @@ this step, so add it by hand to <code>~/.cargo/config.toml</code>):</p>
 <div class="pre-wrap">
 <pre># ~/.cargo/config.toml
 [registries.crates-registry]
-index = "http://{addr}/git/index"</pre>
+index = "{url}/git/index"</pre>
 <button class="copy-btn" onclick="copyToClipboard(this)" aria-label="Copy to clipboard">
   <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><rect x="3" y="3" width="12" height="12" rx="2"></rect></svg>
   <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 12 9 18 20 6"></polyline></svg>
@@ -462,7 +465,7 @@ function copyToClipboard(button) {{
 </body>
 </html>
 "#,
-        addr = server_addr,
+        url = public_url,
     )
 }
 
@@ -544,5 +547,20 @@ mod tests {
         };
 
         assert_eq!(to_string(&errors).unwrap(), expected);
+    }
+
+    #[test]
+    fn me_page_uses_public_url() {
+        let url: PublicUrl = "https://crates.example.org".parse().unwrap();
+        let page = me_page(&url);
+        assert!(page.contains(r#"index = "https://crates.example.org/git/index""#));
+        assert!(!page.contains("http://"));
+    }
+
+    #[test]
+    fn me_page_default_is_http_server_addr() {
+        let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let page = me_page(&PublicUrl::from(addr));
+        assert!(page.contains(r#"index = "http://127.0.0.1:5000/git/index""#));
     }
 }
