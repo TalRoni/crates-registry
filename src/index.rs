@@ -33,6 +33,8 @@ use warp::hyper::Body;
 
 use git2::{Config as GitConfig, Repository, Signature};
 
+use crate::public_url::PublicUrl;
+
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::from_reader;
@@ -165,7 +167,7 @@ pub struct Index {
 
 impl Index {
     // Create new index if there is already an index in the root the method just open it
-    pub async fn new<P>(root: P, addr: &SocketAddr) -> Result<Self>
+    pub async fn new<P>(root: P, public_url: &PublicUrl) -> Result<Self>
     where
         P: Into<PathBuf>,
     {
@@ -202,7 +204,7 @@ impl Index {
             publish_lock: Mutex::new(()),
         };
         index.ensure_has_commit().await?;
-        index.ensure_config(addr).await?;
+        index.ensure_config(public_url).await?;
         index.update_server_info()?;
 
         Ok(index)
@@ -372,19 +374,20 @@ impl Index {
         Ok(())
     }
 
-    /// Ensure that a valid `config.json` exists and that it is up-to-date.
-    async fn ensure_config(&mut self, addr: &SocketAddr) -> Result<()> {
+    /// Ensure that a valid `config.json` exists and that it is up-to-date
+    /// with the given public URL (rewritten and committed if it changed).
+    async fn ensure_config(&mut self, public_url: &PublicUrl) -> Result<()> {
         let path = self.root.join("config.json");
+        let dl = format!(
+            "{}/api/v1/crates/{{crate}}/{{version}}/download",
+            public_url
+        );
+        let api = public_url.to_string();
         let result = OpenOptions::new().read(true).write(true).open(&path);
         match result {
             Ok(file) => {
                 let mut config =
                     from_reader::<_, Config>(&file).context("failed to parse config.json")?;
-                let dl = format!(
-                    "http://{}/api/v1/crates/{{crate}}/{{version}}/download",
-                    addr
-                );
-                let api = format!("http://{}", addr);
                 if config.dl != dl || config.api.as_ref() != Some(&api) {
                     config.dl = dl;
                     config.api = Some(api);
@@ -403,13 +406,7 @@ impl Index {
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let file = File::create(&path).context("failed to create config.json")?;
-                let config = Config {
-                    dl: format!(
-                        "http://{}/api/v1/crates/{{crate}}/{{version}}/download",
-                        addr
-                    ),
-                    api: Some(format!("http://{}", addr)),
-                };
+                let config = Config { dl, api: Some(api) };
                 to_writer_pretty(&file, &config).context("failed to write config.json")?;
 
                 self.add_and_commit(vec!["config.json"], "Add initial config.json")
@@ -545,7 +542,7 @@ mod tests {
     async fn empty_index_repository() {
         let root = tempdir().unwrap();
         let addr = SocketAddr::from_str("192.168.0.1:9999").unwrap();
-        let index = Index::new(root.as_ref(), &addr).await.unwrap();
+        let index = Index::new(root.as_ref(), &addr.into()).await.unwrap();
         let repository = index.repository.lock().await;
         assert_eq!(repository.state(), RepositoryState::Clean);
         assert!(repository.head().is_ok());
@@ -569,7 +566,7 @@ mod tests {
         file.write_all(br#"{"dl":"foobar"}"#).unwrap();
 
         let addr = SocketAddr::from_str("254.0.0.0:1").unwrap();
-        let index = Index::new(root.as_ref(), &addr).await.unwrap();
+        let index = Index::new(root.as_ref(), &addr.into()).await.unwrap();
         let repository = index.repository.lock().await;
 
         assert_eq!(repository.state(), RepositoryState::Clean);
@@ -586,19 +583,98 @@ mod tests {
         assert_eq!(config.api, Some("http://254.0.0.0:1".to_string()));
     }
 
+    fn read_config(root: &Path) -> Config {
+        let file = File::open(root.join("config.json")).unwrap();
+        from_reader::<_, Config>(&file).unwrap()
+    }
+
+    /// `--public-url https://crates.example.org` is advertised verbatim.
+    #[tokio::test]
+    async fn public_url_hostname_in_config() {
+        let root = tempdir().unwrap();
+        let url: PublicUrl = "https://crates.example.org".parse().unwrap();
+        let _index = Index::new(root.as_ref(), &url).await.unwrap();
+
+        let config = read_config(root.as_ref());
+        assert_eq!(
+            config.dl,
+            "https://crates.example.org/api/v1/crates/{crate}/{version}/download"
+        );
+        assert_eq!(config.api, Some("https://crates.example.org".to_string()));
+    }
+
+    /// With TLS and no explicit public URL the default scheme is https.
+    #[tokio::test]
+    async fn tls_default_public_url_in_config() {
+        let root = tempdir().unwrap();
+        let addr = SocketAddr::from_str("10.1.2.3:8443").unwrap();
+        let url = PublicUrl::from_socket_addr(&addr, true);
+        let _index = Index::new(root.as_ref(), &url).await.unwrap();
+
+        let config = read_config(root.as_ref());
+        assert_eq!(
+            config.dl,
+            "https://10.1.2.3:8443/api/v1/crates/{crate}/{version}/download"
+        );
+        assert_eq!(config.api, Some("https://10.1.2.3:8443".to_string()));
+    }
+
+    /// Restarting with a different public URL rewrites and commits
+    /// `config.json`, leaving a clean working tree.
+    #[tokio::test]
+    async fn changed_public_url_updates_and_commits_config() {
+        let root = tempdir().unwrap();
+        let addr = SocketAddr::from_str("127.0.0.1:5000").unwrap();
+        {
+            let _index = Index::new(root.as_ref(), &PublicUrl::from(addr))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            read_config(root.as_ref()).api,
+            Some("http://127.0.0.1:5000".to_string())
+        );
+
+        let url: PublicUrl = "https://crates.example.org".parse().unwrap();
+        let index = Index::new(root.as_ref(), &url).await.unwrap();
+        let config = read_config(root.as_ref());
+        assert_eq!(config.api, Some("https://crates.example.org".to_string()));
+        assert_eq!(
+            config.dl,
+            "https://crates.example.org/api/v1/crates/{crate}/{version}/download"
+        );
+
+        let repository = index.repository.lock().await;
+        let head = repository.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.message().unwrap(), "Update config.json");
+        let mut opts = StatusOptions::new();
+        opts.include_untracked(true);
+        let statuses = repository.statuses(Some(&mut opts)).unwrap();
+        assert!(
+            statuses
+                .iter()
+                .all(|s| s.path().ok() != Some("config.json")),
+            "config.json not committed"
+        );
+    }
+
     /// Test that we can create an `Index` in the same registry directory
     /// multiple times without problems.
     #[tokio::test]
     async fn recreate_index() {
         let root = tempdir().unwrap();
-        let addr = "127.0.0.1:0".parse().unwrap();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
         {
-            let _index = Index::new(root.path(), &addr).await.unwrap();
+            let _index = Index::new(root.path(), &PublicUrl::from(addr))
+                .await
+                .unwrap();
         }
 
         {
-            let _index = Index::new(root.path(), &addr).await.unwrap();
+            let _index = Index::new(root.path(), &PublicUrl::from(addr))
+                .await
+                .unwrap();
         }
     }
 
@@ -607,8 +683,10 @@ mod tests {
     #[tokio::test]
     async fn no_untracked_files() {
         let root = tempdir().unwrap();
-        let addr = "127.0.0.1:0".parse().unwrap();
-        let index = Index::new(root.path(), &addr).await.unwrap();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let index = Index::new(root.path(), &PublicUrl::from(addr))
+            .await
+            .unwrap();
         let repository = index.repository.lock().await;
 
         // The repository should be clean.

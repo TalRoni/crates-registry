@@ -2,6 +2,8 @@ use std::{net::SocketAddr, path::PathBuf, str::FromStr};
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::public_url::PublicUrl;
+
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 #[command(propagate_version = true)]
@@ -69,7 +71,8 @@ pub struct ServeArgs {
     /// The address to serve on. By default we serve on 0.0.0.0:5000
     #[arg(short, long, value_parser = SocketAddr::from_str, default_value_t = SocketAddr::from(([0, 0, 0, 0], 5000)))]
     pub binding_addr: SocketAddr,
-    /// The address of the server. By default the address is the local address: 127.0.0.1:5000
+    /// The address of the server. By default the address is the local address: 127.0.0.1:5000.
+    /// Used to derive the advertised URL when `--public-url` is not given.
     #[arg(short, long, value_parser = SocketAddr::from_str, default_value_t = SocketAddr::from(([127, 0, 0, 1], 5000)))]
     pub server_addr: SocketAddr,
     /// Path to the file holding the shared bearer auth token.
@@ -89,6 +92,14 @@ pub struct ServeArgs {
     /// enable HTTPS.
     #[arg(long, requires = "tls_cert")]
     pub tls_key: Option<PathBuf>,
+    /// The public base URL (scheme://host[:port]) that clients use to reach
+    /// this registry, e.g. `https://crates.example.org`. It is advertised in
+    /// the index' `config.json` (`dl`/`api`) and the `/me` cargo snippet.
+    /// Use it when serving behind a DNS name or a reverse proxy. Defaults to
+    /// `https://<server-addr>` when TLS is enabled and `http://<server-addr>`
+    /// otherwise.
+    #[arg(long, value_parser = PublicUrl::from_str)]
+    pub public_url: Option<PublicUrl>,
 }
 
 impl ServeArgs {
@@ -108,6 +119,19 @@ impl ServeArgs {
             )),
         }
     }
+
+    /// The effective public URL advertised to clients: `--public-url` if
+    /// given, otherwise derived from `--server-addr` with `https` when TLS
+    /// is enabled (`--tls-cert`/`--tls-key`) and `http` otherwise.
+    pub fn effective_public_url(&self) -> PublicUrl {
+        match &self.public_url {
+            Some(url) => url.clone(),
+            None => PublicUrl::from_socket_addr(
+                &self.server_addr,
+                self.tls_cert.is_some() && self.tls_key.is_some(),
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +146,7 @@ mod tests {
             token_file: None,
             tls_cert,
             tls_key,
+            public_url: None,
         }
     }
 
@@ -152,5 +177,68 @@ mod tests {
         assert!(args(None, Some(PathBuf::from("key.pem")))
             .tls_config()
             .is_err());
+    }
+
+    #[test]
+    fn public_url_defaults_to_http_server_addr() {
+        assert_eq!(
+            args(None, None).effective_public_url().as_str(),
+            "http://127.0.0.1:5000"
+        );
+    }
+
+    #[test]
+    fn public_url_defaults_to_https_with_tls() {
+        let a = args(
+            Some(PathBuf::from("cert.pem")),
+            Some(PathBuf::from("key.pem")),
+        );
+        assert_eq!(a.effective_public_url().as_str(), "https://127.0.0.1:5000");
+    }
+
+    #[test]
+    fn explicit_public_url_wins() {
+        let mut a = args(
+            Some(PathBuf::from("cert.pem")),
+            Some(PathBuf::from("key.pem")),
+        );
+        a.public_url = Some("https://crates.example.org".parse().unwrap());
+        assert_eq!(
+            a.effective_public_url().as_str(),
+            "https://crates.example.org"
+        );
+    }
+
+    #[test]
+    fn cli_parses_public_url_flag() {
+        let cli = Cli::try_parse_from([
+            "crates-registry",
+            "serve",
+            "--root-registry",
+            "/tmp/r",
+            "--public-url",
+            "https://crates.example.org/",
+        ])
+        .unwrap();
+        let Commands::Serve(a) = cli.command else {
+            panic!("expected serve")
+        };
+        assert_eq!(
+            a.effective_public_url().as_str(),
+            "https://crates.example.org"
+        );
+    }
+
+    #[test]
+    fn cli_rejects_invalid_public_url() {
+        assert!(Cli::try_parse_from([
+            "crates-registry",
+            "serve",
+            "--root-registry",
+            "/tmp/r",
+            "--public-url",
+            "https://crates.example.org/some/path",
+        ])
+        .is_err());
     }
 }

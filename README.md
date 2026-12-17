@@ -63,6 +63,21 @@ $ crates-registry serve --root-registry /registry \
 of them is a usage error. Omitting both keeps the previous plain-HTTP
 behavior unchanged.
 
+#### Public URL (DNS name / reverse proxy)
+The server advertises its own URL to cargo in the index's `config.json`
+(`dl`/`api`) and in the `/me` cargo config snippet. By default this is
+derived from `--server-addr`: `https://<server-addr>` when `--tls-cert`/
+`--tls-key` are given, `http://<server-addr>` otherwise. When clients reach
+the registry under a DNS name or through a reverse proxy, set it explicitly:
+```bash
+$ crates-registry serve --root-registry /registry \
+    --public-url https://crates.example.org
+```
+`--public-url` must be an `http`/`https` origin (`scheme://host[:port]`); a
+path prefix (e.g. `https://host/registry`) is not supported, since all routes
+are served at the root. Changing it (or the derived default) and restarting rewrites and
+commits `config.json` automatically.
+
 ## Configuring your environment
 Once you have a server set up and running, it's time to tell your rust components to use it.
 
