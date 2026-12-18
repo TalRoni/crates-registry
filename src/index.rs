@@ -99,7 +99,52 @@ pub struct Entry {
     /// The `links` string value from the package's manifest, or null if
     /// not specified. This field is optional and defaults to null.
     pub links: Option<String>,
+    /// Set of features using the newer `dep:` (namespaced) or `pkg?/feat`
+    /// (weak dependency) syntax. These are stored separately from
+    /// `features` so that older versions of cargo, which cannot parse
+    /// them, ignore them instead of failing. Absent if empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features2: Option<BTreeMap<String, Vec<String>>>,
+    /// The schema version of this entry. Absent is treated as 1; it is
+    /// set to 2 when `features2` is present so that cargo versions that
+    /// do not understand `features2` skip the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+    /// The minimal supported Rust version (the `rust-version` field of
+    /// the package's manifest), used for MSRV-aware dependency
+    /// resolution. Absent if not specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_version: Option<String>,
 }
+
+impl Entry {
+    /// Index schema version used when `features2` is present.
+    pub const FEATURES2_SCHEMA_VERSION: u32 = 2;
+
+    /// Whether a feature's values use syntax that older cargo versions
+    /// cannot parse in the `features` field: namespaced dependencies
+    /// (`dep:foo`) or weak dependency features (`foo?/bar`).
+    pub fn is_features2_feature(values: &[String]) -> bool {
+        values
+            .iter()
+            .any(|value| value.starts_with("dep:") || value.contains("?/"))
+    }
+
+    /// Split a full feature map (as sent in publish metadata) into the
+    /// index's `features` and `features2` maps, following the cargo
+    /// registry index format. `features2` is `None` if no feature needs
+    /// the newer syntax.
+    pub fn split_features(features: FeatureMap) -> (FeatureMap, Option<FeatureMap>) {
+        let (features2, features): (BTreeMap<_, _>, BTreeMap<_, _>) = features
+            .into_iter()
+            .partition(|(_, values)| Self::is_features2_feature(values));
+        let features2 = (!features2.is_empty()).then_some(features2);
+        (features, features2)
+    }
+}
+
+/// A feature map: feature name to the features/dependencies it enables.
+pub type FeatureMap = BTreeMap<String, Vec<String>>;
 
 pub(crate) struct Entries(SmolSet<[Entry; 10]>);
 
@@ -575,6 +620,66 @@ mod tests {
     use git2::StatusShow;
 
     use tempfile::tempdir;
+
+    fn features(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn split_features_moves_namespaced_and_weak_features() {
+        let (plain, features2) = Entry::split_features(features(&[
+            ("default", &["std"]),
+            ("std", &[]),
+            ("derive", &["serde/derive"]),
+            ("serde", &["dep:serde"]),
+            ("weak", &["std", "tokio?/rt"]),
+        ]));
+        assert_eq!(
+            plain,
+            features(&[
+                ("default", &["std"]),
+                ("std", &[]),
+                ("derive", &["serde/derive"])
+            ])
+        );
+        assert_eq!(
+            features2,
+            Some(features(&[
+                ("serde", &["dep:serde"]),
+                ("weak", &["std", "tokio?/rt"])
+            ]))
+        );
+
+        let (plain, features2) = Entry::split_features(features(&[("a", &["b", "c/d"])]));
+        assert_eq!(plain, features(&[("a", &["b", "c/d"])]));
+        assert_eq!(features2, None);
+    }
+
+    #[test]
+    fn entry_new_fields_round_trip() {
+        let line = r#"{"name":"foo","vers":"1.0.0","deps":[],"cksum":"abc","features":{"std":[]},"yanked":false,"links":null,"features2":{"serde":["dep:serde"]},"v":2,"rust_version":"1.70"}"#;
+        let entry = from_str::<Entry>(line).unwrap();
+        assert_eq!(entry.v, Some(2));
+        assert_eq!(entry.rust_version.as_deref(), Some("1.70"));
+        assert_eq!(
+            entry.features2,
+            Some(features(&[("serde", &["dep:serde"])]))
+        );
+        assert_eq!(to_string(&entry).unwrap(), line);
+    }
+
+    #[test]
+    fn legacy_entry_loads_and_serializes_unchanged() {
+        let line = r#"{"name":"foo","vers":"1.0.0","deps":[],"cksum":"abc","features":{},"yanked":false,"links":null}"#;
+        let entry = from_str::<Entry>(line).unwrap();
+        assert_eq!(entry.v, None);
+        assert_eq!(entry.features2, None);
+        assert_eq!(entry.rust_version, None);
+        assert_eq!(to_string(&entry).unwrap(), line);
+    }
 
     #[tokio::test]
     async fn empty_index_repository() {
