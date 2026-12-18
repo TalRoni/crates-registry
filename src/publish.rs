@@ -153,11 +153,20 @@ struct MetaData {
     /// The `links` string value from the package's manifest, or null if
     /// not specified. This field is optional and defaults to null.
     links: Option<String>,
+    /// The minimal supported Rust version (`rust-version` from the
+    /// manifest). May be null or absent (older cargo does not send it).
+    #[serde(default)]
+    rust_version: Option<String>,
 }
 
 impl From<(MetaData, &[u8])> for Entry {
     fn from(source: (MetaData, &[u8])) -> Self {
         let (metadata, data) = source;
+        // Features using `dep:` / `pkg?/feat` syntax go into `features2`
+        // (with `v: 2`) so that older cargo ignores rather than chokes on
+        // them; see the cargo registry index format.
+        let (features, features2) = Entry::split_features(metadata.features);
+        let v = features2.as_ref().map(|_| Entry::FEATURES2_SCHEMA_VERSION);
 
         Self {
             name: metadata.name,
@@ -168,9 +177,15 @@ impl From<(MetaData, &[u8])> for Entry {
                 .map(crate::index::Dep::from)
                 .collect(),
             cksum: format!("{:x}", Sha256::digest(data)),
-            features: metadata.features,
+            features,
             yanked: false,
             links: metadata.links,
+            features2,
+            v,
+            rust_version: metadata
+                .rust_version
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
         }
     }
 }
@@ -1022,6 +1037,9 @@ mod tests {
             features: BTreeMap::new(),
             yanked: false,
             links: None,
+            features2: None,
+            v: None,
+            rust_version: None,
         }
     }
 
@@ -1110,7 +1128,13 @@ mod tests {
     /// Build a `/api/v1/crates/new` request body for `name`@`vers` with
     /// the given crate `data`.
     fn publish_body(name: &str, vers: &str, data: &[u8]) -> Bytes {
-        let json = serde_json::json!({
+        publish_body_with(name, vers, data, serde_json::json!({}))
+    }
+
+    /// Like `publish_body`, but with the fields of the JSON object
+    /// `extra` merged into (and overriding) the default metadata.
+    fn publish_body_with(name: &str, vers: &str, data: &[u8], extra: serde_json::Value) -> Bytes {
+        let mut metadata = serde_json::json!({
             "name": name,
             "vers": vers,
             "deps": [],
@@ -1119,8 +1143,11 @@ mod tests {
             "keywords": [],
             "categories": [],
             "badges": {},
-        })
-        .to_string();
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            metadata[key] = value.clone();
+        }
+        let json = metadata.to_string();
         let mut body = Vec::new();
         body.extend_from_slice(&(json.len() as u32).to_ne_bytes());
         body.extend_from_slice(json.as_bytes());
@@ -1214,6 +1241,189 @@ mod tests {
             names.sort();
             names
         }
+    }
+
+    // Regression tests for issue #51: `v`, `features2` and `rust_version`
+    // from the publish metadata must make it into the index entry.
+
+    /// Parse every line of `name`'s index file as raw JSON.
+    fn index_line_json(registry: &Registry, name: &str) -> Vec<serde_json::Value> {
+        read_to_string(registry.index_file(name))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn namespaced_features_and_rust_version_are_indexed() {
+        let registry = Registry::new().await;
+        let body = publish_body_with(
+            "nsfeat",
+            "1.0.0",
+            b"data",
+            serde_json::json!({
+                "features": {
+                    "default": ["std"],
+                    "std": [],
+                    "serde": ["dep:serde"],
+                    "weak": ["tokio?/rt", "std"],
+                },
+                "rust_version": "1.70",
+            }),
+        );
+        publish_crate(body, registry.index.clone(), &registry.crates)
+            .await
+            .unwrap();
+
+        let lines = index_line_json(&registry, "nsfeat");
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert_eq!(line["v"], serde_json::json!(2));
+        assert_eq!(line["rust_version"], serde_json::json!("1.70"));
+        assert_eq!(
+            line["features"],
+            serde_json::json!({"default": ["std"], "std": []})
+        );
+        assert_eq!(
+            line["features2"],
+            serde_json::json!({"serde": ["dep:serde"], "weak": ["tokio?/rt", "std"]})
+        );
+
+        // The typed view agrees and the committed file matches.
+        let entries: Entries = read_to_string(registry.index_file("nsfeat"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let entry = entries.iter().next().unwrap();
+        assert_eq!(entry.v, Some(2));
+        assert_eq!(entry.rust_version.as_deref(), Some("1.70"));
+        assert!(entry.features2.as_ref().unwrap().contains_key("serde"));
+        assert_eq!(
+            registry
+                .committed(&crate_path("nsfeat").join("nsfeat"))
+                .unwrap(),
+            read_to_string(registry.index_file("nsfeat")).unwrap()
+        );
+
+        // Republishing the same version is still rejected.
+        let body = publish_body_with(
+            "nsfeat",
+            "1.0.0",
+            b"other data",
+            serde_json::json!({"features": {"serde": ["dep:serde"]}, "rust_version": "1.70"}),
+        );
+        let err = publish_crate(body, registry.index.clone(), &registry.crates)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "crate version 1.0.0 of crate nsfeat is already uploaded"
+        );
+        assert_eq!(registry.versions("nsfeat"), vec!["1.0.0".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn plain_features_stay_v1_without_new_fields() {
+        let registry = Registry::new().await;
+        let body = publish_body_with(
+            "plainfeat",
+            "1.0.0",
+            b"data",
+            serde_json::json!({
+                "features": {"default": ["std"], "std": [], "derive": ["serde/derive"]},
+                "rust_version": null,
+            }),
+        );
+        publish_crate(body, registry.index.clone(), &registry.crates)
+            .await
+            .unwrap();
+
+        let line = &index_line_json(&registry, "plainfeat")[0];
+        let object = line.as_object().unwrap();
+        assert!(!object.contains_key("v"));
+        assert!(!object.contains_key("features2"));
+        assert!(!object.contains_key("rust_version"));
+        assert_eq!(
+            line["features"],
+            serde_json::json!({"default": ["std"], "std": [], "derive": ["serde/derive"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn rust_version_alone_is_recorded_without_v2() {
+        let registry = Registry::new().await;
+        let body = publish_body_with(
+            "msrvonly",
+            "0.1.0",
+            b"data",
+            serde_json::json!({"rust_version": "1.56.1"}),
+        );
+        publish_crate(body, registry.index.clone(), &registry.crates)
+            .await
+            .unwrap();
+
+        let line = &index_line_json(&registry, "msrvonly")[0];
+        assert_eq!(line["rust_version"], serde_json::json!("1.56.1"));
+        assert!(!line.as_object().unwrap().contains_key("v"));
+        assert!(!line.as_object().unwrap().contains_key("features2"));
+    }
+
+    #[tokio::test]
+    async fn empty_rust_version_is_not_recorded() {
+        let registry = Registry::new().await;
+        let body = publish_body_with(
+            "emptymsrv",
+            "0.1.0",
+            b"data",
+            serde_json::json!({"rust_version": "  "}),
+        );
+        publish_crate(body, registry.index.clone(), &registry.crates)
+            .await
+            .unwrap();
+
+        let line = &index_line_json(&registry, "emptymsrv")[0];
+        assert!(!line.as_object().unwrap().contains_key("rust_version"));
+    }
+
+    #[tokio::test]
+    async fn legacy_index_lines_still_load_and_accept_new_versions() {
+        let registry = Registry::new().await;
+        registry.publish("legacy", "1.0.0", b"v1").await.unwrap();
+
+        // Rewrite the index file as an older registry version would have
+        // written it: no `v`, `features2` or `rust_version` keys at all.
+        let legacy_line = r#"{"name":"legacy","vers":"1.0.0","deps":[],"cksum":"abc","features":{},"yanked":false,"links":null}"#;
+        std::fs::write(registry.index_file("legacy"), legacy_line).unwrap();
+
+        // Duplicate detection still works against the legacy line.
+        let err = registry
+            .publish("legacy", "1.0.0", b"v1")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "crate version 1.0.0 of crate legacy is already uploaded"
+        );
+
+        let body = publish_body_with(
+            "legacy",
+            "2.0.0",
+            b"v2",
+            serde_json::json!({"features": {"x": ["dep:x"]}, "rust_version": "1.80"}),
+        );
+        publish_crate(body, registry.index.clone(), &registry.crates)
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.versions("legacy"),
+            vec!["1.0.0".to_string(), "2.0.0".to_string()]
+        );
+        let contents = read_to_string(registry.index_file("legacy")).unwrap();
+        assert!(
+            contents.lines().any(|line| line == legacy_line),
+            "legacy line must be preserved byte-for-byte: {contents}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
