@@ -667,6 +667,13 @@ fn migrate_legacy_paths_blocking(
                         file.display(),
                         target.display()
                     );
+                    // The lowercase location belongs to a *different*
+                    // crate (a pre-#48 case collision). Its `.crate`
+                    // namespace must not receive this crate's files:
+                    // they would be served as, and could later be
+                    // overwritten by publishes of, the other crate.
+                    // Leave everything of this crate where it is.
+                    continue;
                 }
             } else {
                 move_file(&file, &target, index_root)?;
@@ -734,7 +741,18 @@ pub async fn migrate_legacy_paths(index: &Index, crates_folder: &Path) -> Result
             continue;
         }
         let expected = crate_path(file_name).join(index_file_name(file_name));
-        if expected != deleted && index.root().join(&expected).is_file() {
+        if expected == deleted {
+            continue;
+        }
+        // Only treat this as a completed move if the lowercase file is
+        // the moved one, i.e. it records exactly the legacy spelling
+        // (legacy files were named after the crate verbatim). A
+        // different spelling there is another crate from a pre-#48 case
+        // collision, and the deletion must not be committed as a move.
+        let expected_path = index.root().join(&expected);
+        if expected_path.is_file()
+            && matches!(recorded_crate_name(&expected_path), Ok(Some(n)) if n == file_name)
+        {
             changed.push(deleted);
             changed.push(expected);
         }
@@ -1589,6 +1607,104 @@ mod tests {
             .statuses(Some(git2::StatusOptions::new().include_untracked(true)))
             .unwrap();
         assert_eq!(statuses.len(), 0, "working tree not clean after migration");
+    }
+
+    /// Pre-#48 case collision: `MyCrate` (legacy path) and `mycrate`
+    /// (lowercase path) both exist with disjoint versions. The migration
+    /// must leave `MyCrate` entirely alone; in particular, its `.crate`
+    /// files must not be moved into `mycrate`'s namespace, where they
+    /// would be served as (and overwritten by publishes of) `mycrate`.
+    #[tokio::test]
+    async fn legacy_case_collision_is_not_migrated() {
+        let registry = Registry::new().await;
+        let root = registry.index.root().to_path_buf();
+
+        registry
+            .publish("mycrate", "1.0.0", b"lower")
+            .await
+            .unwrap();
+        let lower_index = read_to_string(root.join("my/cr/mycrate")).unwrap();
+
+        let legacy_index = to_string(&sample_entry("MyCrate", "9.9.9", "abc")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(root.join("My/Cr/MyCrate"), &legacy_index).unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate"], "legacy")
+            .await
+            .unwrap();
+        let legacy_blob = registry.crates.join("My/Cr/MyCrate-9.9.9.crate");
+        std::fs::create_dir_all(legacy_blob.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_blob, b"ONLY-COPY").unwrap();
+
+        let head = registry.head();
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        // Nothing was moved, overwritten, or committed.
+        assert_eq!(registry.head(), head);
+        assert_eq!(
+            read_to_string(root.join("My/Cr/MyCrate")).unwrap(),
+            legacy_index
+        );
+        assert_eq!(
+            read_to_string(root.join("my/cr/mycrate")).unwrap(),
+            lower_index
+        );
+        assert_eq!(std::fs::read(&legacy_blob).unwrap(), b"ONLY-COPY");
+        assert!(!registry.crate_file("mycrate", "9.9.9").exists());
+        assert_eq!(
+            std::fs::read(registry.crate_file("mycrate", "1.0.0")).unwrap(),
+            b"lower"
+        );
+
+        // A later publish of `mycrate` at the legacy-only version must
+        // not clobber `MyCrate`'s blob.
+        registry.publish("mycrate", "9.9.9", b"new").await.unwrap();
+        assert_eq!(std::fs::read(&legacy_blob).unwrap(), b"ONLY-COPY");
+        assert_eq!(
+            std::fs::read(registry.crate_file("mycrate", "9.9.9")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            read_to_string(root.join("My/Cr/MyCrate")).unwrap(),
+            legacy_index
+        );
+    }
+
+    /// The interrupted-migration recovery must not commit the deletion of
+    /// a legacy index file whose lowercase counterpart is a *different*
+    /// crate (pre-#48 case collision) as a completed move.
+    #[tokio::test]
+    async fn deleted_legacy_file_next_to_collided_crate_is_not_committed() {
+        let registry = Registry::new().await;
+        let root = registry.index.root().to_path_buf();
+
+        registry
+            .publish("mycrate", "1.0.0", b"lower")
+            .await
+            .unwrap();
+        let legacy_index = to_string(&sample_entry("MyCrate", "9.9.9", "abc")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(root.join("My/Cr/MyCrate"), &legacy_index).unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate"], "legacy")
+            .await
+            .unwrap();
+        std::fs::remove_file(root.join("My/Cr/MyCrate")).unwrap();
+
+        let head = registry.head();
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        assert_eq!(registry.head(), head);
+        assert_eq!(
+            registry.committed(Path::new("My/Cr/MyCrate")),
+            Some(legacy_index)
+        );
     }
 
     #[test]
