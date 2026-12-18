@@ -26,6 +26,7 @@ use crate::publish::crate_file_name;
 use crate::publish::crate_path;
 use crate::publish::is_valid_crate_name;
 use crate::publish::is_valid_crate_version;
+use crate::publish::migrate_legacy_paths;
 use crate::publish::publish_crate;
 use crate::serve_frontend;
 use warp::http::StatusCode;
@@ -153,6 +154,11 @@ pub async fn serve(
                 )
             })?,
     );
+    // Move index/.crate files written under mixed-case names before #48
+    // to the lowercase layout cargo looks up.
+    migrate_legacy_paths(&git_index, &crates_folder)
+        .await
+        .context("failed to migrate crate paths to lowercase")?;
 
     // `GET /me`: onboarding page with the cargo config snippet and
     // instructions for obtaining the shared token so a user can
