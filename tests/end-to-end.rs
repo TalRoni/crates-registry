@@ -378,6 +378,65 @@ async fn get_http() {
     test_publish_and_consume(Locator::Socket(addr), &token).await
 }
 
+/// A crate with uppercase letters in its name must be resolvable by
+/// cargo, which looks up index files by the lowercased name (#48).
+#[tokio::test]
+async fn mixed_case_crate_can_be_published_and_consumed() {
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+
+    let src_root = tempdir().unwrap();
+    let src_root = src_root.path();
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), &token).unwrap();
+
+    let my_lib = src_root.join("MyLib");
+    cargo_init(
+        &home,
+        ["--lib", "--name", "MyLib", my_lib.to_str().unwrap()],
+    )
+    .await
+    .unwrap();
+    append(&my_lib.join("src").join("lib.rs"), "pub fn foo() {}\n").unwrap();
+    cargo_publish(
+        &home,
+        [
+            "--manifest-path",
+            my_lib.join("Cargo.toml").to_str().unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+
+    assert!(reg_root.path().join("index/my/li/mylib").is_file());
+    assert!(reg_root
+        .path()
+        .join("crates/my/li/mylib-0.1.0.crate")
+        .is_file());
+    assert_eq!(
+        send_download_request(addr, Method::GET, "MyLib", "0.1.0").await,
+        200
+    );
+
+    let my_bin = src_root.join("my-bin");
+    let cargo_toml = my_bin.join("Cargo.toml");
+    cargo_init(&home, ["--bin", my_bin.to_str().unwrap()])
+        .await
+        .unwrap();
+    let data = format!(r#"MyLib = {{version = "*", registry = "{}"}}"#, REGISTRY);
+    append(&cargo_toml, data).unwrap();
+    append(
+        &my_bin.join("src").join("main.rs"),
+        "#[allow(unused_imports)] use MyLib::foo;\n",
+    )
+    .unwrap();
+
+    cargo(
+        &home,
+        ["check", "--manifest-path", cargo_toml.to_str().unwrap()],
+    )
+    .await
+    .unwrap();
+}
+
 /// Check that we can consume a published crate through the file system.
 #[tokio::test]
 async fn get_filesystem() {

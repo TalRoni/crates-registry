@@ -217,7 +217,29 @@ impl Index {
         self.publish_lock.lock().await
     }
 
+    /// Paths (relative to the root) of tracked files that are missing
+    /// from the working tree, whether or not their removal is staged.
+    pub(crate) async fn deleted_files(&self) -> Result<Vec<PathBuf>> {
+        let repository = self.repository.lock().await;
+        let mut options = git2::StatusOptions::new();
+        options.include_untracked(false).include_ignored(false);
+        let statuses = repository
+            .statuses(Some(&mut options))
+            .context("failed to retrieve git repository status")?;
+        Ok(statuses
+            .iter()
+            .filter(|s| {
+                s.status()
+                    .intersects(git2::Status::WT_DELETED | git2::Status::INDEX_DELETED)
+            })
+            .filter_map(|s| s.path().ok().map(PathBuf::from))
+            .collect())
+    }
+
     /// Stage `files` and create a commit with them.
+    ///
+    /// Files that no longer exist in the working tree are staged as
+    /// removals.
     ///
     /// If this fails before the commit is created, any staging done for
     /// `files` is discarded again (best effort), so that a later commit
@@ -273,10 +295,26 @@ impl Index {
         let mut index = repository
             .index()
             .context("failed to retrieve git repository index")?;
+        let workdir = repository.workdir();
         for relative_path in relative_paths {
-            index
-                .add_path(relative_path)
-                .context("failed to add file to git index")?;
+            // A path that no longer exists in the working tree is staged
+            // as a removal (e.g. an index file that was moved to its
+            // lowercase location, see issue #48).
+            let removed = workdir.is_some_and(|dir| {
+                matches!(
+                    dir.join(relative_path).symlink_metadata(),
+                    Err(err) if err.kind() == ErrorKind::NotFound
+                )
+            });
+            if removed {
+                index
+                    .remove_path(relative_path)
+                    .context("failed to remove file from git index")?;
+            } else {
+                index
+                    .add_path(relative_path)
+                    .context("failed to add file to git index")?;
+            }
             index
                 .write()
                 .context("failed to write git repository index")?;

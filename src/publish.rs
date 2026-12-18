@@ -176,8 +176,29 @@ impl From<(MetaData, &[u8])> for Entry {
 }
 
 /// Craft the file name for a crate named `name` in version `version`.
+///
+/// Like the index, `.crate` storage is keyed on the lowercased crate
+/// name (see [`crate_path`] and issue #48).
 pub fn crate_file_name(name: &str, version: &str) -> String {
-    format!("{}-{}.crate", name, version)
+    format!("{}-{}.crate", name.to_ascii_lowercase(), version)
+}
+
+/// The file name of a crate's index file. The cargo index format
+/// requires this to be the lowercased crate name (see issue #48).
+pub fn index_file_name(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+/// Normalize a crate name for uniqueness checks: names that only differ
+/// in ASCII case or in `-` vs `_` denote the same crate (as on
+/// crates.io, and as cargo treats them in lookups; see issue #48).
+pub(crate) fn normalized_crate_name(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'-' => '_',
+            b => b.to_ascii_lowercase() as char,
+        })
+        .collect()
 }
 
 /// Maximum length we allow for a crate name. This matches crates.io's
@@ -259,7 +280,17 @@ fn parse_metadata(bytes: &mut Bytes, json_length: usize) -> Result<MetaData> {
 }
 
 /// Infer the path to a crate inside the index from its name.
+///
+/// As mandated by the cargo index format, the path is derived from the
+/// *lowercased* name, which is what cargo uses for lookups (see issue
+/// #48). The same layout is used for `.crate` storage.
 pub fn crate_path(name: &str) -> PathBuf {
+    raw_crate_path(&name.to_ascii_lowercase())
+}
+
+/// The pre-#48 path layout, using `name` exactly as given. Only used to
+/// locate legacy mixed-case files for migration.
+fn raw_crate_path(name: &str) -> PathBuf {
     // Should have been verified already at this point.
     debug_assert!(name.is_ascii());
 
@@ -451,6 +482,293 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
     .context("publish task failed")?
 }
 
+/// Read a crate's index file at `path` and return the crate name as
+/// recorded in its entries (i.e., with its original spelling).
+fn recorded_crate_name(path: &Path) -> Result<Option<String>> {
+    let entries = read_entries(path)?;
+    Ok(entries.iter().next().map(|entry| entry.name.clone()))
+}
+
+/// Find an already published crate whose name is the same as `name`
+/// after normalization (ASCII case-insensitive, `-` == `_`) but which is
+/// spelled differently. Returns that crate's recorded name, if any.
+///
+/// Only the index directories that can possibly hold such a crate are
+/// inspected: [`crate_path`] depends on (at most) the first four
+/// characters of the lowercased name, so we enumerate all `-`/`_`
+/// variants of those (at most 16 directories).
+fn find_conflicting_crate(index_root: &Path, name: &str) -> Result<Option<String>> {
+    let lower = name.to_ascii_lowercase();
+    let normalized = normalized_crate_name(name);
+    let prefix_len = match lower.len() {
+        0..=2 => 0,
+        3 => 1,
+        _ => 4,
+    };
+
+    let mut prefixes = vec![String::new()];
+    for b in lower.bytes().take(prefix_len) {
+        let choices: Vec<char> = match b {
+            b'-' | b'_' => vec!['-', '_'],
+            b => vec![b as char],
+        };
+        prefixes = prefixes
+            .iter()
+            .flat_map(|prefix| {
+                choices.iter().map(move |c| {
+                    let mut prefix = prefix.clone();
+                    prefix.push(*c);
+                    prefix
+                })
+            })
+            .collect();
+    }
+
+    for prefix in prefixes {
+        // Any name with this prefix and the same length maps to the same
+        // directory; pad with a placeholder to compute it.
+        let probe = format!("{}{}", prefix, "x".repeat(lower.len() - prefix.len()));
+        let dir = index_root.join(crate_path(&probe));
+        let iter = match std::fs::read_dir(&dir) {
+            Ok(iter) => iter,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to read directory {}", dir.display()))
+            }
+        };
+        for dir_entry in iter {
+            let dir_entry =
+                dir_entry.with_context(|| format!("failed to read directory {}", dir.display()))?;
+            let file_name = dir_entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if !is_valid_crate_name(file_name) || normalized_crate_name(file_name) != normalized {
+                continue;
+            }
+            if !dir_entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            if let Some(existing) = recorded_crate_name(&dir_entry.path())? {
+                if existing != name {
+                    return Ok(Some(existing));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Read and parse the crate index file at `path`.
+fn read_entries(path: &Path) -> Result<Entries> {
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    contents
+        .try_into()
+        .with_context(|| format!("failed to parse index file {}", path.display()))
+}
+
+/// Recursively collect all regular files below `dir`, skipping entries
+/// whose name starts with a `.` (in particular `.git`).
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for dir_entry in std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory {}", dir.display()))?
+    {
+        let dir_entry =
+            dir_entry.with_context(|| format!("failed to read directory {}", dir.display()))?;
+        if dir_entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let file_type = dir_entry
+            .file_type()
+            .with_context(|| format!("failed to stat {}", dir_entry.path().display()))?;
+        if file_type.is_dir() {
+            collect_files(&dir_entry.path(), out)?;
+        } else if file_type.is_file() {
+            out.push(dir_entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Whether `a` and `b` refer to the same existing file (e.g. on a
+/// case-insensitive file system).
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// Move `from` to `to`, creating `to`'s parent directories and removing
+/// directories below `root` left empty by the move.
+fn move_file(from: &Path, to: &Path, root: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    std::fs::rename(from, to)
+        .with_context(|| format!("failed to move {} to {}", from.display(), to.display()))?;
+    if let Some(parent) = from.parent() {
+        remove_empty_dirs(parent, root);
+    }
+    Ok(())
+}
+
+/// Move index and `.crate` files stored under a mixed-case name (as done
+/// before issue #48) to their lowercase location. Index paths (relative
+/// to `index_root`) that were moved, old and new, are appended to
+/// `changed` as they are moved, so the caller can commit them even if a
+/// later move fails.
+fn migrate_legacy_paths_blocking(
+    index_root: &Path,
+    crates_folder: &Path,
+    changed: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut files = Vec::new();
+    collect_files(index_root, &mut files)?;
+    files.sort();
+
+    for file in files {
+        let Ok(relative) = file.strip_prefix(index_root).map(Path::to_path_buf) else {
+            continue;
+        };
+        let Some(file_name) = relative.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // Only consider files that look like crate index files; this
+        // skips `config.json` and anything else that may live here.
+        if !is_valid_crate_name(file_name) {
+            continue;
+        }
+        let entries = match read_entries(&file) {
+            Ok(entries) => entries,
+            Err(err) => {
+                warn!("not migrating {}: {:#}", file.display(), err);
+                continue;
+            }
+        };
+        let Some(name) = entries.iter().next().map(|entry| entry.name.clone()) else {
+            continue;
+        };
+        if !is_valid_crate_name(&name) || !name.eq_ignore_ascii_case(file_name) {
+            continue;
+        }
+
+        let expected = crate_path(&name).join(index_file_name(&name));
+        if relative != expected {
+            let target = index_root.join(&expected);
+            if target.exists() {
+                if !same_file(&file, &target) {
+                    warn!(
+                        "cannot move index file {} to {}: target already exists; \
+                         resolve the conflicting crates manually",
+                        file.display(),
+                        target.display()
+                    );
+                    // The lowercase location belongs to a *different*
+                    // crate (a pre-#48 case collision). Its `.crate`
+                    // namespace must not receive this crate's files:
+                    // they would be served as, and could later be
+                    // overwritten by publishes of, the other crate.
+                    // Leave everything of this crate where it is.
+                    continue;
+                }
+            } else {
+                move_file(&file, &target, index_root)?;
+                changed.push(relative.clone());
+                changed.push(expected);
+            }
+        }
+
+        for entry in entries.iter().filter(|entry| entry.name == name) {
+            if !is_valid_crate_name(&entry.name) || !is_valid_crate_version(&entry.vers) {
+                continue;
+            }
+            let old = crates_folder
+                .join(raw_crate_path(&entry.name))
+                .join(format!("{}-{}.crate", entry.name, entry.vers));
+            let new = crates_folder
+                .join(crate_path(&entry.name))
+                .join(crate_file_name(&entry.name, &entry.vers));
+            if old == new || !old.is_file() {
+                continue;
+            }
+            if new.exists() {
+                if !same_file(&old, &new) {
+                    warn!(
+                        "cannot move crate file {} to {}: target already exists",
+                        old.display(),
+                        new.display()
+                    );
+                }
+                continue;
+            }
+            move_file(&old, &new, crates_folder)?;
+        }
+    }
+    Ok(())
+}
+
+/// Migrate index and `.crate` files stored under mixed-case paths (as
+/// written before issue #48) to the lowercase layout cargo expects, and
+/// commit the moved index files. Intended to run once on startup, before
+/// serving requests.
+pub async fn migrate_legacy_paths(index: &Index, crates_folder: &Path) -> Result<()> {
+    let _publish_guard = index.lock_publish().await;
+
+    let index_root = index.root().to_path_buf();
+    let crates_folder = crates_folder.to_path_buf();
+    let (changed, result) = tokio::task::spawn_blocking(move || {
+        let mut changed = Vec::new();
+        let result = migrate_legacy_paths_blocking(&index_root, &crates_folder, &mut changed);
+        (changed, result)
+    })
+    .await
+    .context("index migration task failed")?;
+    let mut changed = changed;
+
+    // Recover from an earlier run that moved index files but did not get
+    // to commit them (crash or failed commit): a tracked mixed-case index
+    // file that is gone from the working tree while its lowercase
+    // counterpart exists is staged as moved, too.
+    for deleted in index.deleted_files().await? {
+        let Some(file_name) = deleted.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_valid_crate_name(file_name) || changed.contains(&deleted) {
+            continue;
+        }
+        let expected = crate_path(file_name).join(index_file_name(file_name));
+        if expected == deleted {
+            continue;
+        }
+        // Only treat this as a completed move if the lowercase file is
+        // the moved one, i.e. it records exactly the legacy spelling
+        // (legacy files were named after the crate verbatim). A
+        // different spelling there is another crate from a pre-#48 case
+        // collision, and the deletion must not be committed as a move.
+        let expected_path = index.root().join(&expected);
+        if expected_path.is_file()
+            && matches!(recorded_crate_name(&expected_path), Ok(Some(n)) if n == file_name)
+        {
+            changed.push(deleted);
+            changed.push(expected);
+        }
+    }
+
+    // Commit whatever was moved, even if a later move failed, so the
+    // served index never lags behind the working tree.
+    if !changed.is_empty() {
+        index
+            .add_and_commit(&changed, "Move crate index files to lowercase paths")
+            .await
+            .context("failed to commit migrated index files")?;
+    }
+    result.context("failed to migrate mixed-case index/crate paths")
+}
+
 /// Store a validated crate: update its index file, write the crate file,
 /// and commit, all under the index's publish lock and with rollback on
 /// failure (see issue #43).
@@ -463,7 +781,7 @@ async fn store_crate(
     data: Bytes,
 ) -> Result<()> {
     let crate_meta_dir = index.root().join(crate_path(&crate_name));
-    let crate_meta_path = crate_meta_dir.join(&crate_name);
+    let crate_meta_path = crate_meta_dir.join(index_file_name(&crate_name));
     let crate_dir = crates_folder.join(crate_path(&crate_name));
     let crate_file_path = crate_dir.join(crate_file_name(&crate_name, &crate_vers));
 
@@ -472,6 +790,18 @@ async fn store_crate(
     // the same crate can lose each other's index updates and race the
     // duplicate-version check (issue #43).
     let _publish_guard = index.lock_publish().await;
+
+    // Names differing only in case or `-`/`_` denote the same crate;
+    // refuse to register a look-alike of an existing crate (issue #48).
+    if let Some(existing) = find_conflicting_crate(index.root(), &crate_name)? {
+        anyhow::bail!(
+            "crate name '{}' conflicts with existing crate '{}': crate names are compared \
+             case-insensitively and with '-' and '_' treated as equal; publish under the \
+             existing name (or ask the registry administrator to resolve the conflict)",
+            crate_name,
+            existing
+        );
+    }
 
     let previous_index = match std::fs::read_to_string(&crate_meta_path) {
         Ok(contents) => Some(contents),
@@ -604,6 +934,29 @@ mod tests {
         assert_eq!(&crate_path("abc"), Path::new("3/a"));
         assert_eq!(&crate_path("abcd"), Path::new("ab/cd"));
         assert_eq!(&crate_path("ydasdayusiy"), Path::new("yd/as"));
+        // Paths are derived from the lowercased name (issue #48).
+        assert_eq!(&crate_path("R"), Path::new("1"));
+        assert_eq!(&crate_path("Abc"), Path::new("3/a"));
+        assert_eq!(&crate_path("MyCrate"), Path::new("my/cr"));
+        assert_eq!(index_file_name("MyCrate"), "mycrate");
+        assert_eq!(
+            crate_file_name("MyCrate", "1.0.0-Beta"),
+            "mycrate-1.0.0-Beta.crate"
+        );
+    }
+
+    #[test]
+    fn crate_name_normalization() {
+        assert_eq!(normalized_crate_name("Foo_Bar"), "foo_bar");
+        assert_eq!(normalized_crate_name("foo-bar"), "foo_bar");
+        assert_eq!(
+            normalized_crate_name("foo-bar"),
+            normalized_crate_name("FOO_BAR")
+        );
+        assert_ne!(
+            normalized_crate_name("foobar"),
+            normalized_crate_name("foo_bar")
+        );
     }
 
     #[test]
@@ -809,7 +1162,10 @@ mod tests {
         }
 
         fn index_file(&self, name: &str) -> PathBuf {
-            self.index.root().join(crate_path(name)).join(name)
+            self.index
+                .root()
+                .join(crate_path(name))
+                .join(index_file_name(name))
         }
 
         fn crate_file(&self, name: &str, vers: &str) -> PathBuf {
@@ -1034,6 +1390,320 @@ mod tests {
         assert_eq!(
             std::fs::read(registry.crate_file("commitfail", "2.0.0")).unwrap(),
             b"v2"
+        );
+    }
+
+    // Regression tests for issue #48: index/crate paths use the
+    // lowercased name, and look-alike names are rejected.
+
+    #[tokio::test]
+    async fn mixed_case_crate_is_stored_at_lowercase_path() {
+        let registry = Registry::new().await;
+        registry.publish("MyCrate", "1.0.0", b"v1").await.unwrap();
+
+        let index_file = registry.index.root().join("my/cr/mycrate");
+        assert!(index_file.is_file());
+        assert!(!registry.index.root().join("My").exists());
+        assert_eq!(registry.index_file("MyCrate"), index_file);
+        // The entry keeps the crate's original spelling.
+        let entries = read_entries(&index_file).unwrap();
+        assert_eq!(entries.iter().next().unwrap().name, "MyCrate");
+        assert_eq!(
+            registry.committed(Path::new("my/cr/mycrate")),
+            Some(read_to_string(&index_file).unwrap())
+        );
+        assert_eq!(
+            std::fs::read(registry.crates.join("my/cr/mycrate-1.0.0.crate")).unwrap(),
+            b"v1"
+        );
+        assert!(!registry.crates.join("My").exists());
+
+        // Publishing a new version under the exact same spelling works.
+        registry.publish("MyCrate", "1.1.0", b"v2").await.unwrap();
+        assert_eq!(
+            registry.versions("MyCrate"),
+            vec!["1.0.0".to_string(), "1.1.0".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn look_alike_crate_names_are_rejected() {
+        let registry = Registry::new().await;
+        registry.publish("MyCrate", "1.0.0", b"a").await.unwrap();
+        registry.publish("foo-bar", "1.0.0", b"b").await.unwrap();
+        // `-`/`_` within the first four characters changes the index
+        // directory, which must not hide a collision.
+        registry.publish("a-bcd", "1.0.0", b"c").await.unwrap();
+        // Short names live in fixed directories.
+        registry.publish("x-y", "1.0.0", b"s").await.unwrap();
+        registry.publish("Zz", "1.0.0", b"t").await.unwrap();
+
+        let head_before = registry.head();
+        for (name, existing) in [
+            ("mycrate", "MyCrate"),
+            ("MYCRATE", "MyCrate"),
+            ("foo_bar", "foo-bar"),
+            ("Foo_Bar", "foo-bar"),
+            ("FOO-BAR", "foo-bar"),
+            ("a_bcd", "a-bcd"),
+            ("A_BCD", "a-bcd"),
+            ("x_y", "x-y"),
+            ("X-Y", "x-y"),
+            ("zz", "Zz"),
+        ] {
+            let err = registry.publish(name, "2.0.0", b"x").await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "crate name '{}' conflicts with existing crate '{}': crate names are \
+                     compared case-insensitively and with '-' and '_' treated as equal; \
+                     publish under the existing name (or ask the registry administrator to \
+                     resolve the conflict)",
+                    name, existing
+                ),
+            );
+        }
+        assert_eq!(registry.head(), head_before);
+        assert_eq!(
+            Registry::files_in(&registry.index.root().join("fo/o_")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            Registry::files_in(&registry.index.root().join("my/cr")),
+            vec!["mycrate".to_string()]
+        );
+        assert_eq!(registry.versions("MyCrate"), vec!["1.0.0".to_string()]);
+
+        // Unrelated names sharing a directory are still fine.
+        registry.publish("foo-baz", "1.0.0", b"d").await.unwrap();
+        registry.publish("foobar", "1.0.0", b"e").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_mixed_case_paths_are_migrated() {
+        let registry = Registry::new().await;
+        let root = registry.index.root().to_path_buf();
+
+        // Lay out files the way pre-#48 versions did.
+        let entry = |vers: &str| to_string(&sample_entry("MyCrate", vers, "abc")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(
+            root.join("My/Cr/MyCrate"),
+            format!("{}\n{}", entry("1.0.0"), entry("1.1.0")),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("3/A")).unwrap();
+        std::fs::write(
+            root.join("3/A/Abc"),
+            to_string(&sample_entry("Abc", "0.1.0", "def")).unwrap(),
+        )
+        .unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate", "3/A/Abc"], "legacy")
+            .await
+            .unwrap();
+        std::fs::create_dir_all(registry.crates.join("My/Cr")).unwrap();
+        std::fs::write(registry.crates.join("My/Cr/MyCrate-1.0.0.crate"), b"one").unwrap();
+        std::fs::write(registry.crates.join("My/Cr/MyCrate-1.1.0.crate"), b"two").unwrap();
+        std::fs::create_dir_all(registry.crates.join("3/A")).unwrap();
+        std::fs::write(registry.crates.join("3/A/Abc-0.1.0.crate"), b"abc").unwrap();
+        // An already lowercase crate is left alone.
+        registry.publish("plain", "1.0.0", b"p").await.unwrap();
+        let plain_before = registry.committed(Path::new("pl/ai/plain"));
+
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        assert!(root.join("my/cr/mycrate").is_file());
+        assert!(root.join("3/a/abc").is_file());
+        assert!(!root.join("My").exists());
+        assert!(!root.join("3/A").exists());
+        assert_eq!(
+            registry.versions("MyCrate"),
+            vec!["1.0.0".to_string(), "1.1.0".to_string()]
+        );
+        assert_eq!(
+            std::fs::read(registry.crate_file("MyCrate", "1.0.0")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            std::fs::read(registry.crate_file("MyCrate", "1.1.0")).unwrap(),
+            b"two"
+        );
+        assert_eq!(
+            std::fs::read(registry.crates.join("3/a/abc-0.1.0.crate")).unwrap(),
+            b"abc"
+        );
+        assert!(!registry.crates.join("My").exists());
+        assert!(!registry.crates.join("3/A").exists());
+
+        // The move is committed: old paths gone, new ones present.
+        assert_eq!(registry.committed(Path::new("My/Cr/MyCrate")), None);
+        assert_eq!(registry.committed(Path::new("3/A/Abc")), None);
+        assert_eq!(
+            registry.committed(Path::new("my/cr/mycrate")),
+            Some(read_to_string(root.join("my/cr/mycrate")).unwrap())
+        );
+        assert!(registry.committed(Path::new("3/a/abc")).is_some());
+        assert_eq!(registry.committed(Path::new("pl/ai/plain")), plain_before);
+        let repo = Repository::open(&root).unwrap();
+        let statuses = repo
+            .statuses(Some(git2::StatusOptions::new().include_untracked(true)))
+            .unwrap();
+        assert_eq!(statuses.len(), 0, "working tree not clean after migration");
+
+        // Running it again is a no-op.
+        let head = registry.head();
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+        assert_eq!(registry.head(), head);
+
+        // And the migrated crate is now protected against look-alikes and
+        // can get new versions.
+        assert!(registry.publish("mycrate", "2.0.0", b"x").await.is_err());
+        registry
+            .publish("MyCrate", "2.0.0", b"three")
+            .await
+            .unwrap();
+    }
+
+    /// A migration whose files were moved but never committed (crash or
+    /// failed commit) is completed on the next run.
+    #[tokio::test]
+    async fn interrupted_migration_is_committed_on_next_run() {
+        let registry = Registry::new().await;
+        let root = registry.index.root().to_path_buf();
+
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(
+            root.join("My/Cr/MyCrate"),
+            to_string(&sample_entry("MyCrate", "1.0.0", "abc")).unwrap(),
+        )
+        .unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate"], "legacy")
+            .await
+            .unwrap();
+        // Simulate the rename having happened without the commit.
+        std::fs::create_dir_all(root.join("my/cr")).unwrap();
+        std::fs::rename(root.join("My/Cr/MyCrate"), root.join("my/cr/mycrate")).unwrap();
+        remove_empty_dirs(&root.join("My/Cr"), &root);
+
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        assert_eq!(registry.committed(Path::new("My/Cr/MyCrate")), None);
+        assert_eq!(
+            registry.committed(Path::new("my/cr/mycrate")),
+            Some(read_to_string(root.join("my/cr/mycrate")).unwrap())
+        );
+        let repo = Repository::open(&root).unwrap();
+        let statuses = repo
+            .statuses(Some(git2::StatusOptions::new().include_untracked(true)))
+            .unwrap();
+        assert_eq!(statuses.len(), 0, "working tree not clean after migration");
+    }
+
+    /// Pre-#48 case collision: `MyCrate` (legacy path) and `mycrate`
+    /// (lowercase path) both exist with disjoint versions. The migration
+    /// must leave `MyCrate` entirely alone; in particular, its `.crate`
+    /// files must not be moved into `mycrate`'s namespace, where they
+    /// would be served as (and overwritten by publishes of) `mycrate`.
+    #[tokio::test]
+    async fn legacy_case_collision_is_not_migrated() {
+        let registry = Registry::new().await;
+        let root = registry.index.root().to_path_buf();
+
+        registry
+            .publish("mycrate", "1.0.0", b"lower")
+            .await
+            .unwrap();
+        let lower_index = read_to_string(root.join("my/cr/mycrate")).unwrap();
+
+        let legacy_index = to_string(&sample_entry("MyCrate", "9.9.9", "abc")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(root.join("My/Cr/MyCrate"), &legacy_index).unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate"], "legacy")
+            .await
+            .unwrap();
+        let legacy_blob = registry.crates.join("My/Cr/MyCrate-9.9.9.crate");
+        std::fs::create_dir_all(legacy_blob.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_blob, b"ONLY-COPY").unwrap();
+
+        let head = registry.head();
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        // Nothing was moved, overwritten, or committed.
+        assert_eq!(registry.head(), head);
+        assert_eq!(
+            read_to_string(root.join("My/Cr/MyCrate")).unwrap(),
+            legacy_index
+        );
+        assert_eq!(
+            read_to_string(root.join("my/cr/mycrate")).unwrap(),
+            lower_index
+        );
+        assert_eq!(std::fs::read(&legacy_blob).unwrap(), b"ONLY-COPY");
+        assert!(!registry.crate_file("mycrate", "9.9.9").exists());
+        assert_eq!(
+            std::fs::read(registry.crate_file("mycrate", "1.0.0")).unwrap(),
+            b"lower"
+        );
+
+        // A later publish of `mycrate` at the legacy-only version must
+        // not clobber `MyCrate`'s blob.
+        registry.publish("mycrate", "9.9.9", b"new").await.unwrap();
+        assert_eq!(std::fs::read(&legacy_blob).unwrap(), b"ONLY-COPY");
+        assert_eq!(
+            std::fs::read(registry.crate_file("mycrate", "9.9.9")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            read_to_string(root.join("My/Cr/MyCrate")).unwrap(),
+            legacy_index
+        );
+    }
+
+    /// The interrupted-migration recovery must not commit the deletion of
+    /// a legacy index file whose lowercase counterpart is a *different*
+    /// crate (pre-#48 case collision) as a completed move.
+    #[tokio::test]
+    async fn deleted_legacy_file_next_to_collided_crate_is_not_committed() {
+        let registry = Registry::new().await;
+        let root = registry.index.root().to_path_buf();
+
+        registry
+            .publish("mycrate", "1.0.0", b"lower")
+            .await
+            .unwrap();
+        let legacy_index = to_string(&sample_entry("MyCrate", "9.9.9", "abc")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(root.join("My/Cr/MyCrate"), &legacy_index).unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate"], "legacy")
+            .await
+            .unwrap();
+        std::fs::remove_file(root.join("My/Cr/MyCrate")).unwrap();
+
+        let head = registry.head();
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        assert_eq!(registry.head(), head);
+        assert_eq!(
+            registry.committed(Path::new("My/Cr/MyCrate")),
+            Some(legacy_index)
         );
     }
 
