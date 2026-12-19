@@ -356,7 +356,7 @@ fn version_already_published(entries: &Entries, name: &str, vers: &str) -> bool 
 /// The data is written in full (`write_all`) to a temporary file in the
 /// same directory, flushed to disk, and then renamed over `path`, so
 /// readers never observe a partially written file (see issue #43).
-fn write_file_atomically(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomically(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
@@ -1456,6 +1456,56 @@ mod tests {
         }
 
         // The committed index file must match the working copy.
+        let committed = registry
+            .committed(&crate_path("racy").join("racy"))
+            .unwrap();
+        assert_eq!(
+            committed,
+            read_to_string(registry.index_file("racy")).unwrap()
+        );
+    }
+
+    /// Yanks racing with publishes of the same crate must not lose
+    /// either update (issue #53): yanks and publishes share the index's
+    /// publish lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_yank_and_publish_keep_both_updates() {
+        const N: usize = 8;
+        let registry = Arc::new(Registry::new().await);
+        for i in 0..N {
+            registry
+                .publish("racy", &format!("0.0.{}", i), b"old")
+                .await
+                .unwrap();
+        }
+
+        let mut tasks = Vec::new();
+        for i in 0..N {
+            let registry2 = registry.clone();
+            tasks.push(tokio::spawn(async move {
+                registry2
+                    .publish("racy", &format!("1.0.{}", i), b"new")
+                    .await
+            }));
+            tasks.push(tokio::spawn(crate::yank::set_yanked(
+                registry.index.clone(),
+                "racy".to_string(),
+                format!("0.0.{}", i),
+                true,
+            )));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        let entries: Entries = read_to_string(registry.index_file("racy"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(entries.len(), 2 * N);
+        for entry in entries.iter() {
+            assert_eq!(entry.yanked, entry.vers.starts_with("0.0."), "{:?}", entry);
+        }
         let committed = registry
             .committed(&crate_path("racy").join("racy"))
             .unwrap();

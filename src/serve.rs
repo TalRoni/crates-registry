@@ -29,6 +29,8 @@ use crate::publish::is_valid_crate_version;
 use crate::publish::migrate_legacy_paths;
 use crate::publish::publish_crate;
 use crate::serve_frontend;
+use crate::yank::set_yanked;
+use crate::yank::NotFound;
 use warp::http::StatusCode;
 use warp::http::Uri;
 use warp::reject::Reject;
@@ -68,6 +70,12 @@ impl From<&Error> for RegistryErrors {
                 .collect(),
         }
     }
+}
+
+/// The `{"ok": true}` body cargo expects from successful yank/unyank.
+#[derive(Debug, Serialize)]
+struct OkResponse {
+    ok: bool,
 }
 
 pub enum ServerBinding {
@@ -271,9 +279,55 @@ pub async fn serve(
                 .map_err(|err| warp::reject::custom(ServerError(Error::from(err))))
         })
         .with(warp::trace::request());
-    // `/api/v1/crates/new` is the only mutating endpoint today, so it's
-    // the only one that requires the shared bearer token. Index fetches
-    // and crate downloads stay unauthenticated to keep reads frictionless.
+    // The mutating cargo Web API endpoints (publish, yank, unyank) require
+    // the shared bearer token. Index fetches and crate downloads stay
+    // unauthenticated to keep reads frictionless.
+    //
+    // Yank / unyank (issue #53) flip the `yanked` flag of a version in
+    // the index and commit it, under the same lock as publishes.
+    let yank_index = git_index.clone();
+    let yank = warp::path("api")
+        .and(warp::path("v1"))
+        .and(warp::path("crates"))
+        .and(warp::path::param())
+        .and(warp::path::param())
+        .and(warp::path("yank"))
+        .and(warp::path::end())
+        .and(warp::delete())
+        .and(with_auth(token.clone()))
+        .and_then(move |name: String, version: String| {
+            let index = yank_index.clone();
+            async move {
+                response(
+                    set_yanked(index, name, version, true)
+                        .await
+                        .map(|()| reply::json(&OkResponse { ok: true })),
+                )
+            }
+        })
+        .with(warp::trace::request());
+    let unyank_index = git_index.clone();
+    let unyank = warp::path("api")
+        .and(warp::path("v1"))
+        .and(warp::path("crates"))
+        .and(warp::path::param())
+        .and(warp::path::param())
+        .and(warp::path("unyank"))
+        .and(warp::path::end())
+        .and(warp::put())
+        .and(with_auth(token.clone()))
+        .and_then(move |name: String, version: String| {
+            let index = unyank_index.clone();
+            async move {
+                response(
+                    set_yanked(index, name, version, false)
+                        .await
+                        .map(|()| reply::json(&OkResponse { ok: true })),
+                )
+            }
+        })
+        .with(warp::trace::request());
+
     let publish = warp::path("api")
         .and(warp::path("v1"))
         .and(warp::path("crates"))
@@ -307,6 +361,8 @@ pub async fn serve(
         .or(crates)
         .or(download)
         .or(publish)
+        .or(yank)
+        .or(unyank)
         .or(dist_dir)
         .or(rustup_dir)
         // .or(sparse_index)
@@ -489,11 +545,19 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
                 }],
             },
         )
+    } else if let Some(ServerError(error)) = err
+        .find::<ServerError>()
+        .filter(|ServerError(error)| error.downcast_ref::<NotFound>().is_some())
+    {
+        // Unknown crate/version (e.g. yank of a version that was never
+        // published).
+        (StatusCode::NOT_FOUND, RegistryErrors::from(error))
     } else if let Some(ServerError(error)) = err.find::<ServerError>() {
-        // Every current caller of `response()` only ever produces
-        // validation/parsing errors from client-supplied input, so we map
-        // these to 400 rather than letting them fall through as opaque
-        // 500s with no JSON body.
+        // Errors from `response()` callers are mostly validation/parsing
+        // errors from client-supplied input, so we map them to 400 rather
+        // than letting them fall through as opaque 500s with no JSON body.
+        // (Server-side failures such as a failed git commit also end up
+        // here for now; unknown crates/versions are 404, handled above.)
         (StatusCode::BAD_REQUEST, RegistryErrors::from(error))
     } else if err.is_not_found() {
         (

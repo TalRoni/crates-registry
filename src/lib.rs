@@ -8,6 +8,7 @@ mod publish;
 mod rustup;
 mod serve;
 mod serve_frontend;
+mod yank;
 
 pub use auth::load_or_generate_token;
 pub use cli::Cli;

@@ -120,6 +120,21 @@ Tow utilities to import new crates:
 
 You can also publish crates using the `cargo publish` command.
 
+### Yanking
+A published version can be yanked (and un-yanked) with the standard cargo commands:
+```bash
+cargo yank my-crate --version 1.2.3 --registry my-registry
+cargo yank my-crate --version 1.2.3 --undo --registry my-registry
+```
+These use the cargo Web API endpoints `DELETE /api/v1/crates/{name}/{version}/yank`
+and `PUT /api/v1/crates/{name}/{version}/unyank`. Both require the shared bearer
+token (like publishing) and return `{"ok": true}`. They flip the version's `yanked`
+flag in the index and commit the change to the index git repository. Yanking an
+already-yanked version (or un-yanking a non-yanked one) is a no-op that still
+succeeds. An unknown crate or version gets a `404` with a cargo-format error body
+(`{"errors":[{"detail":"..."}]}`). Yanked versions stay downloadable, so existing
+lockfiles keep working, but cargo won't pick them for new resolutions.
+
 ## Releasing / CD
 Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which builds the Docker image and publishes it to Docker Hub tagged with both the version (without the leading `v`) and `latest`.
 
@@ -148,8 +163,10 @@ cargo audit
 
 Crates Registry uses a single shared bearer token, checked only on the
 handful of endpoints that mutate the registry (currently
-`PUT /api/v1/crates/new` for publishing and `PUT /api/load-pack-file`
-for loading a packed rust installation). Every other endpoint —
+`PUT /api/v1/crates/new` for publishing,
+`DELETE /api/v1/crates/{name}/{version}/yank` and
+`PUT /api/v1/crates/{name}/{version}/unyank` for yanking, and
+`PUT /api/load-pack-file` for loading a packed rust installation). Every other endpoint —
 including index/crate reads, rustup downloads, the web UI, and the
 `GET /me` onboarding page — has **no authentication at all**.
 
