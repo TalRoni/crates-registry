@@ -579,3 +579,183 @@ async fn protected_routes_reject_missing_or_malformed_auth_header() {
         .expect("failed to send request");
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
+
+/// Read the `yanked` flag of `name`@`vers` from the registry's index.
+fn index_yanked(reg_root: &Path, index_rel: &str, vers: &str) -> bool {
+    let contents = std::fs::read_to_string(reg_root.join("index").join(index_rel)).unwrap();
+    contents
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|entry| entry["vers"] == vers)
+        .unwrap_or_else(|| panic!("no index entry for version {vers}"))["yanked"]
+        .as_bool()
+        .unwrap()
+}
+
+/// Whether the index git repository's working tree matches `HEAD`
+/// (i.e. every index change has been committed).
+fn index_is_clean(reg_root: &Path) -> bool {
+    let output = Command::new("git")
+        .current_dir(reg_root.join("index"))
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    output.stdout.is_empty()
+}
+
+/// `cargo yank` and `cargo yank --undo` work against the server, flip
+/// the index entry's `yanked` flag and commit the change (#53).
+#[tokio::test]
+async fn cargo_yank_and_undo() {
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+
+    let src_root = tempdir().unwrap();
+    let src_root = src_root.path();
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), &token).unwrap();
+
+    let my_lib = src_root.join("my-lib");
+    cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
+        .await
+        .unwrap();
+    cargo_publish(
+        &home,
+        [
+            "--manifest-path",
+            my_lib.join("Cargo.toml").to_str().unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(!index_yanked(reg_root.path(), "my/-l/my-lib", "0.1.0"));
+
+    cargo(
+        &home,
+        [
+            "yank",
+            "my-lib",
+            "--version",
+            "0.1.0",
+            "--registry",
+            REGISTRY,
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(index_yanked(reg_root.path(), "my/-l/my-lib", "0.1.0"));
+    assert!(index_is_clean(reg_root.path()));
+
+    // Yanking again is a no-op success.
+    cargo(
+        &home,
+        [
+            "yank",
+            "my-lib",
+            "--version",
+            "0.1.0",
+            "--registry",
+            REGISTRY,
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(index_yanked(reg_root.path(), "my/-l/my-lib", "0.1.0"));
+
+    cargo(
+        &home,
+        [
+            "yank",
+            "my-lib",
+            "--version",
+            "0.1.0",
+            "--undo",
+            "--registry",
+            REGISTRY,
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(!index_yanked(reg_root.path(), "my/-l/my-lib", "0.1.0"));
+    assert!(index_is_clean(reg_root.path()));
+}
+
+/// Yank/unyank over raw HTTP: `{"ok": true}` on success, 403 without a
+/// valid token, and a cargo-format 404 error for an unknown crate or
+/// version (#53).
+#[tokio::test]
+async fn yank_endpoints_auth_and_not_found() {
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+
+    let src_root = tempdir().unwrap();
+    let src_root = src_root.path();
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), &token).unwrap();
+    let my_lib = src_root.join("my-lib");
+    cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
+        .await
+        .unwrap();
+    cargo_publish(
+        &home,
+        [
+            "--manifest-path",
+            my_lib.join("Cargo.toml").to_str().unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}/api/v1/crates", addr);
+    let auth = format!("Bearer {}", token);
+
+    // Unauthenticated / wrong token.
+    for (method, action) in [(Method::DELETE, "yank"), (Method::PUT, "unyank")] {
+        let url = format!("{}/my-lib/0.1.0/{}", base, action);
+        let response = client.request(method.clone(), &url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{url}");
+        let response = client
+            .request(method, &url)
+            .header("Authorization", "Bearer not-the-real-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{url}");
+    }
+
+    // Success returns `{"ok": true}`.
+    for (method, action) in [(Method::DELETE, "yank"), (Method::PUT, "unyank")] {
+        let response = client
+            .request(method, format!("{}/my-lib/0.1.0/{}", base, action))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(body, serde_json::json!({"ok": true}));
+    }
+
+    // Unknown crate or version: cargo-format 404.
+    for path in ["no-such-crate/0.1.0", "my-lib/9.9.9"] {
+        let response = client
+            .delete(format!("{}/{}/yank", base, path))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        let body: serde_json::Value =
+            serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        let detail = body["errors"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("does not"), "{detail}");
+    }
+
+    // Invalid (traversal) version: cargo-format 400.
+    let response = client
+        .delete(format!("{}/my-lib/..%2f..%2fetc/yank", base))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
