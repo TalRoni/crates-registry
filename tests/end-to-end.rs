@@ -27,6 +27,8 @@ enum Locator {
     Path(PathBuf),
     /// A socket address for HTTP based access of the registry.
     Socket(SocketAddr),
+    /// A socket address for access via the sparse index protocol.
+    Sparse(SocketAddr),
 }
 
 async fn get_listener_in_available_port() -> TcpListener {
@@ -100,6 +102,18 @@ token = "Bearer {token}"
                 r#"
 [registries.{registry}]
 index = "http://{addr}/git/index"
+token = "Bearer {token}"
+"#,
+                registry = REGISTRY,
+                addr = addr,
+                token = token,
+            )
+        }
+        Locator::Sparse(addr) => {
+            format!(
+                r#"
+[registries.{registry}]
+index = "sparse+http://{addr}/index/"
 token = "Bearer {token}"
 "#,
                 registry = REGISTRY,
@@ -758,4 +772,112 @@ async fn yank_endpoints_auth_and_not_found() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Check that cargo can publish, resolve and build against the sparse
+/// index (`sparse+http://.../index/`, #55).
+#[tokio::test]
+async fn get_sparse() {
+    let (_handle, _root, addr, token) = serve_registry().await;
+    test_publish_and_consume(Locator::Sparse(addr), &token).await
+}
+
+/// Raw HTTP behavior of the sparse index: config, crate files with
+/// validators, 304 revalidation, 404 and traversal rejection, and a
+/// yank being visible immediately (#55).
+#[tokio::test]
+async fn sparse_index_http() {
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+    std::fs::write(reg_root.path().join("secret.txt"), "s3cret").unwrap();
+
+    let src_root = tempdir().unwrap();
+    let src_root = src_root.path();
+    let home = setup_cargo_home(src_root, Locator::Sparse(addr), &token).unwrap();
+    let my_lib = src_root.join("my-lib");
+    cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
+        .await
+        .unwrap();
+    cargo_publish(
+        &home,
+        [
+            "--manifest-path",
+            my_lib.join("Cargo.toml").to_str().unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{addr}/index/{path}");
+
+    let config = client.get(url("config.json")).send().await.unwrap();
+    assert_eq!(config.status(), 200);
+    let config: serde_json::Value = serde_json::from_str(&config.text().await.unwrap()).unwrap();
+    assert_eq!(config["api"], format!("http://{addr}"));
+    assert_eq!(
+        config["dl"],
+        format!("http://{addr}/api/v1/crates/{{crate}}/{{version}}/download")
+    );
+
+    let response = client.get(url("my/-l/my-lib")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let etag = response.headers()["etag"].to_str().unwrap().to_string();
+    assert!(response.headers().contains_key("last-modified"));
+    let body = response.text().await.unwrap();
+    let entry: serde_json::Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+    assert_eq!(entry["name"], "my-lib");
+    assert_eq!(entry["yanked"], false);
+
+    let head = client.head(url("my/-l/my-lib")).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["etag"].to_str().unwrap(), etag);
+
+    let not_modified = client
+        .get(url("my/-l/my-lib"))
+        .header("If-None-Match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_modified.status(), 304);
+
+    assert_eq!(
+        client
+            .get(url("se/rd/serde"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    // (`%2e%2e/...` would be normalized away client-side by `url`.)
+    for path in [".git/config", "%2E%2E%2Fsecret.txt", "..%2fsecret.txt"] {
+        let response = client.get(url(path)).send().await.unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+        assert!(!response.text().await.unwrap().contains("s3cret"));
+    }
+
+    // A yank is visible right away: the old ETag no longer matches.
+    cargo(
+        &home,
+        [
+            "yank",
+            "my-lib",
+            "--version",
+            "0.1.0",
+            "--registry",
+            REGISTRY,
+        ],
+    )
+    .await
+    .unwrap();
+    let response = client
+        .get(url("my/-l/my-lib"))
+        .header("If-None-Match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let entry: serde_json::Value =
+        serde_json::from_str(response.text().await.unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(entry["yanked"], true);
 }
