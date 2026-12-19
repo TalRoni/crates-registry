@@ -108,10 +108,25 @@ replace-with = "my-mirror"
 
 # For publish crates.
 [registries]
-my-registry = { index = "https://crates.registry/git/index" }
+my-registry = { index = "sparse+https://crates.registry/index/" }
 
 ```
 Cargo should now be pointing to the correct location to use the mirror.
+
+#### Index protocols
+The index is served over both of cargo's protocols, using the server's public URL
+(`--public-url`, or the bind address by default):
+
+* **Sparse** (recommended, Cargo 1.68+): `sparse+<public-url>/index/`, e.g.
+  `sparse+https://crates.registry/index/`. Cargo fetches only `config.json` and the
+  index files of the crates it needs, revalidating cached copies with `ETag` /
+  `Last-Modified` (`304 Not Modified`), so it works well behind HTTP caches and over
+  slow links.
+* **Git**: `<public-url>/git/index`, e.g. `https://crates.registry/git/index`. Cargo
+  clones and fetches the whole index repository.
+
+Both serve the same index, and publishes and yanks are visible on both immediately.
+The `/me` page shows ready-to-copy snippets for this server.
 
 ## Import crates to the registry.
 Tow utilities to import new crates:

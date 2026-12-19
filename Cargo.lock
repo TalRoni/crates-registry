@@ -248,6 +248,7 @@ dependencies = [
  "futures",
  "git2",
  "glob",
+ "httpdate",
  "include_dir",
  "indicatif",
  "itertools",

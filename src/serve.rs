@@ -29,6 +29,7 @@ use crate::publish::is_valid_crate_version;
 use crate::publish::migrate_legacy_paths;
 use crate::publish::publish_crate;
 use crate::serve_frontend;
+use crate::sparse_index::sparse_index;
 use crate::yank::set_yanked;
 use crate::yank::NotFound;
 use warp::http::StatusCode;
@@ -210,8 +211,12 @@ pub async fn serve(
                 }
             },
         );
-    // Handle sparse index requests at /index/
-    // let sparse_index = warp::path("index").and(warp::fs::dir(index_folder.clone()));
+    // Serve the index over cargo's sparse protocol at /index/ (#55):
+    // `config.json` and crate index files only (allow-listed paths, so
+    // `.git/` and anything outside the index are unreachable), with
+    // ETag / Last-Modified revalidation. Reads are unauthenticated, like
+    // the git index.
+    let sparse_index = sparse_index(index_folder.clone()).with(warp::trace::request());
 
     // Serve the contents of <root>/ at /crates. This allows for directly
     // downloading the .crate files, to which we redirect from the
@@ -357,6 +362,7 @@ pub async fn serve(
     let rustup_dir = warp::path::path("rustup").and(warp::fs::dir(root.join("rustup")));
 
     let routes = me
+        .or(sparse_index)
         .or(frontend)
         .or(crates)
         .or(download)
@@ -365,7 +371,6 @@ pub async fn serve(
         .or(unyank)
         .or(dist_dir)
         .or(rustup_dir)
-        // .or(sparse_index)
         .or(index)
         .recover(handle_rejection);
     // Despite the claim that this function "Returns [...] a Future that
@@ -473,7 +478,20 @@ a space, then the token), since Cargo sends the stored value verbatim as the
 
 <h2>Cargo configuration</h2>
 <p>First, register this registry's index with Cargo (there's no <code>cargo</code> command for
-this step, so add it by hand to <code>~/.cargo/config.toml</code>):</p>
+this step, so add it by hand to <code>~/.cargo/config.toml</code>). The sparse protocol below
+only fetches the index files of the crates you actually use:</p>
+<div class="pre-wrap">
+<pre># ~/.cargo/config.toml
+[registries.crates-registry]
+index = "sparse+{url}/index/"</pre>
+<button class="copy-btn" onclick="copyToClipboard(this)" aria-label="Copy to clipboard">
+  <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><rect x="3" y="3" width="12" height="12" rx="2"></rect></svg>
+  <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 12 9 18 20 6"></polyline></svg>
+  <span class="copied-label" aria-hidden="true">Copied!</span>
+</button>
+</div>
+
+<p>Alternatively, use the git protocol (clones the whole index; needed for Cargo older than 1.68):</p>
 <div class="pre-wrap">
 <pre># ~/.cargo/config.toml
 [registries.crates-registry]
@@ -624,6 +642,7 @@ mod tests {
         let url: PublicUrl = "https://crates.example.org".parse().unwrap();
         let page = me_page(&url);
         assert!(page.contains(r#"index = "https://crates.example.org/git/index""#));
+        assert!(page.contains(r#"index = "sparse+https://crates.example.org/index/""#));
         assert!(!page.contains("http://"));
     }
 
@@ -632,5 +651,6 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let page = me_page(&PublicUrl::from(addr));
         assert!(page.contains(r#"index = "http://127.0.0.1:5000/git/index""#));
+        assert!(page.contains(r#"index = "sparse+http://127.0.0.1:5000/index/""#));
     }
 }
