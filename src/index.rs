@@ -1,7 +1,6 @@
 use anyhow::ensure;
 use anyhow::Context as _;
 use anyhow::Result;
-use bytes::BytesMut;
 use futures::Stream;
 use futures::StreamExt;
 use itertools::process_results;
@@ -22,14 +21,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::AsyncBufReadExt;
-use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
-use tokio::process::ChildStdout;
 use tokio::process::Command;
+use tokio_util::io::ReaderStream;
 use tracing::warn;
-use warp::hyper::body::Sender;
-use warp::hyper::Body;
 
 use git2::{Config as GitConfig, Repository, Signature};
 
@@ -43,6 +39,7 @@ use tokio::sync::Mutex;
 use tokio::sync::MutexGuard;
 use warp::http;
 use warp::path::Tail;
+use warp::Reply as _;
 
 #[derive(Debug, Deserialize, Serialize, Hash, PartialEq, Eq)]
 pub struct Dep {
@@ -517,7 +514,7 @@ pub async fn handle_git<S, B>(
     remote: Option<SocketAddr>,
     mut body: S,
     query: String,
-) -> Result<http::Response<Body>>
+) -> Result<warp::reply::Response>
 where
     S: Stream<Item = Result<B, warp::Error>> + Send + Unpin + 'static,
     B: bytes::Buf + Sized,
@@ -573,39 +570,22 @@ where
         }
     }
 
+    // Stream the rest of the CGI output as the response body, so data is
+    // not fully loaded into memory.
+    let mut resp = warp::reply::stream(ReaderStream::new(git_output)).into_response();
     // Add headers to response (except for Status, which is the "200 OK" line)
-    let mut resp = http::Response::builder();
     for (key, val) in headers {
         if key == "Status" {
-            resp = resp.status(&val.as_bytes()[..3]);
+            *resp.status_mut() = http::StatusCode::from_bytes(&val.as_bytes()[..3])?;
         } else {
-            resp = resp.header(&key, val);
+            resp.headers_mut().insert(
+                http::header::HeaderName::from_bytes(key.as_bytes())?,
+                http::header::HeaderValue::from_str(&val)?,
+            );
         }
     }
 
-    // Create channel, so data can be streamed without being fully loaded
-    // into memory. Requires a separate future to be spawned.
-    let (sender, body) = Body::channel();
-    tokio::spawn(send_git(sender, git_output));
-
-    let resp = resp.body(body)?;
     Ok(resp)
-}
-
-/// Send data from git CGI process to hyper Sender, until there is no more
-/// data left.
-async fn send_git(
-    mut sender: Sender,
-    mut git_output: BufReader<ChildStdout>,
-) -> Result<(), anyhow::Error> {
-    loop {
-        let mut bytes_out = BytesMut::new();
-        git_output.read_buf(&mut bytes_out).await?;
-        if bytes_out.is_empty() {
-            return Ok(());
-        }
-        sender.send_data(bytes_out.freeze()).await?;
-    }
 }
 
 #[cfg(test)]

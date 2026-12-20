@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use bytes::Bytes;
 use sha2::Digest as _;
 use sha2::Sha256;
 use tokio::io::AsyncReadExt as _;
@@ -31,7 +32,6 @@ use warp::http::HeaderMap;
 use warp::http::HeaderValue;
 use warp::http::Response;
 use warp::http::StatusCode;
-use warp::hyper::Body;
 use warp::path::Tail;
 use warp::Filter;
 use warp::Rejection;
@@ -146,8 +146,8 @@ fn truncate_to_secs(time: SystemTime) -> SystemTime {
     }
 }
 
-fn plain(status: StatusCode, body: &'static str) -> Response<Body> {
-    let mut response = Response::new(Body::from(body));
+fn plain(status: StatusCode, body: &'static str) -> Response<Bytes> {
+    let mut response = Response::new(Bytes::from_static(body.as_bytes()));
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -190,7 +190,7 @@ async fn serve_index_file(
     tail: &str,
     if_none_match: Option<String>,
     if_modified_since: Option<String>,
-) -> Response<Body> {
+) -> Response<Bytes> {
     let relative = match resolve(tail) {
         IndexPath::File(relative) => relative,
         IndexPath::NotFound => return plain(StatusCode::NOT_FOUND, "Not found\n"),
@@ -224,7 +224,7 @@ async fn serve_index_file(
     };
 
     let mut response = if not_modified {
-        let mut response = Response::new(Body::empty());
+        let mut response = Response::new(Bytes::new());
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         response
     } else {
@@ -233,7 +233,7 @@ async fn serve_index_file(
         } else {
             "text/plain; charset=utf-8"
         };
-        let mut response = Response::new(Body::from(content));
+        let mut response = Response::new(Bytes::from(content));
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -263,7 +263,7 @@ async fn serve_index_file(
 /// routes.
 pub(crate) fn sparse_index(
     index_root: PathBuf,
-) -> impl Filter<Extract = (Response<Body>,), Error = Rejection> + Clone {
+) -> impl Filter<Extract = (Response<Bytes>,), Error = Rejection> + Clone {
     let index_root = Arc::new(index_root);
     warp::path("index")
         .and(warp::get().or(warp::head()).unify())
@@ -329,7 +329,7 @@ mod tests {
         method: Method,
         path: &str,
         headers: &[(&str, &str)],
-    ) -> Response<Body> {
+    ) -> Response<Bytes> {
         let mut request = warp::test::request().method(method.as_str()).path(path);
         for (name, value) in headers {
             request = request.header(*name, *value);
@@ -338,11 +338,8 @@ mod tests {
         request.filter(&filter).await.unwrap()
     }
 
-    async fn body(response: Response<Body>) -> String {
-        let bytes = warp::hyper::body::to_bytes(response.into_body())
-            .await
-            .unwrap();
-        String::from_utf8(bytes.to_vec()).unwrap()
+    async fn body(response: Response<Bytes>) -> String {
+        String::from_utf8(response.into_body().to_vec()).unwrap()
     }
 
     #[test]

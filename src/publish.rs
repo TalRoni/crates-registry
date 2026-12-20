@@ -29,7 +29,7 @@ use serde_json::from_slice;
 
 use tracing::warn;
 
-use warp::hyper::body::Bytes;
+use bytes::Bytes;
 
 use crate::index::Entries;
 use crate::index::Entry;

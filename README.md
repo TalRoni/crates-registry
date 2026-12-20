@@ -61,7 +61,10 @@ $ crates-registry serve --root-registry /registry \
 ```
 `--tls-cert` and `--tls-key` must be supplied together — passing only one
 of them is a usage error. Omitting both keeps the previous plain-HTTP
-behavior unchanged.
+behavior unchanged. The certificate file may contain a full chain; the key
+may be PKCS#8, PKCS#1 (RSA) or SEC1 (EC) PEM. TLS 1.2 and 1.3 are offered,
+with HTTP/2 and HTTP/1.1 negotiated via ALPN. An unreadable or invalid
+certificate/key makes `serve` exit with an error at startup.
 
 #### Public URL (DNS name / reverse proxy)
 The server advertises its own URL to cargo in the index's `config.json`

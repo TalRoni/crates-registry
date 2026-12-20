@@ -881,3 +881,157 @@ async fn sparse_index_http() {
         serde_json::from_str(response.text().await.unwrap().lines().next().unwrap()).unwrap();
     assert_eq!(entry["yanked"], true);
 }
+
+/// Write a self-signed certificate for `localhost` and its private key as
+/// PEM files into `dir`, returning `(cert_pem, cert_path, key_path)`.
+fn self_signed_cert(dir: &Path) -> (String, PathBuf, PathBuf) {
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = cert.pem();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
+    (cert_pem, cert_path, key_path)
+}
+
+/// With `--tls-cert`/`--tls-key` the server terminates TLS itself (now via
+/// rustls 0.23 instead of warp 0.3's built-in TLS, #57): HTTPS requests
+/// are served, the default public URL is `https://`, and plain HTTP on
+/// the same port is not.
+#[tokio::test]
+async fn tls_serving() {
+    let root = tempdir().unwrap();
+    let path = root.path().to_owned();
+    let (cert_pem, cert_path, key_path) = self_signed_cert(&path);
+    let listener = get_listener_in_available_port().await;
+    let port = listener.local_addr().unwrap().port();
+    let token_file = path.join("token.txt");
+    let token = load_or_generate_token(&token_file).unwrap();
+    let public_url = PublicUrl::from_socket_addr(&listener.local_addr().unwrap(), true);
+
+    let server_path = path.clone();
+    let _handle = spawn(async move {
+        serve(
+            &server_path,
+            listener,
+            public_url,
+            &token_file,
+            Some((cert_path, key_path)),
+        )
+        .await
+        .unwrap()
+    });
+
+    let client = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap())
+        .build()
+        .unwrap();
+    let base = format!("https://localhost:{port}");
+
+    let me = client.get(format!("{base}/me")).send().await.unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+    let body = me.text().await.unwrap();
+    assert!(!body.contains(&token));
+    assert!(body.contains(&format!(
+        "index = \"sparse+https://127.0.0.1:{port}/index/\""
+    )));
+
+    let config = client
+        .get(format!("{base}/index/config.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(config.status(), StatusCode::OK);
+    let config: serde_json::Value = serde_json::from_str(&config.text().await.unwrap()).unwrap();
+    assert_eq!(config["api"], format!("https://127.0.0.1:{port}"));
+
+    // Auth filters and cargo-style JSON errors behave as over plain HTTP.
+    let publish = client
+        .put(format!("{base}/api/v1/crates/new"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(publish.status(), StatusCode::FORBIDDEN);
+    let errors: serde_json::Value = serde_json::from_str(&publish.text().await.unwrap()).unwrap();
+    assert!(errors["errors"][0]["detail"].is_string());
+
+    // Plain HTTP against the TLS port gets no HTTP response.
+    let plain = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/me"))
+        .send()
+        .await;
+    assert!(
+        plain.is_err(),
+        "plain HTTP must not be served on the TLS port"
+    );
+}
+
+/// An unusable TLS key makes `serve()` fail up front with an error rather
+/// than panicking or serving without TLS.
+#[tokio::test]
+async fn tls_invalid_key_is_an_error() {
+    let root = tempdir().unwrap();
+    let path = root.path().to_owned();
+    let (_cert_pem, cert_path, key_path) = self_signed_cert(&path);
+    std::fs::write(&key_path, "not a key").unwrap();
+    let listener = get_listener_in_available_port().await;
+    let token_file = path.join("token.txt");
+    let addr = listener.local_addr().unwrap();
+
+    let result = serve(
+        &path,
+        listener,
+        addr,
+        &token_file,
+        Some((cert_path, key_path)),
+    )
+    .await;
+    let err = result.expect_err("serve must reject an invalid TLS key");
+    assert!(format!("{err:#}").contains("private key"), "{err:#}");
+}
+
+/// Send a raw HTTP/1.1 request head (no body) and return the response
+/// status line.
+async fn raw_request_status(addr: SocketAddr, head: &str) -> String {
+    use tokio::io::AsyncBufReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut status = String::new();
+    reader.read_line(&mut status).await.unwrap();
+    status.trim_end().to_string()
+}
+
+/// The body-size caps on `/api/load-pack-file` and publish still reject an
+/// oversized `Content-Length` with 413 before any of the body is read,
+/// after the move to warp 0.4 / hyper 1.x (#57).
+#[tokio::test]
+async fn oversized_uploads_are_rejected_before_reading_body() {
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+
+    // 2 GiB > the 1 GiB pack-file cap; the body is never sent.
+    let status = raw_request_status(
+        addr,
+        &format!(
+            "PUT /api/load-pack-file HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer {token}\r\nContent-Type: application/x-tar\r\n\
+             Content-Length: 2147483648\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 413"), "{status}");
+
+    // 30 MiB > the 20 MiB publish cap.
+    let status = raw_request_status(
+        addr,
+        &format!(
+            "PUT /api/v1/crates/new HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer {token}\r\nContent-Length: 31457280\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 413"), "{status}");
+}

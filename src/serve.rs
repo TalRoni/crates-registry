@@ -3,17 +3,28 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use anyhow::Context as _;
 use anyhow::Error;
 use anyhow::Result;
 
+use hyper::body::Incoming;
+use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::TokioIo;
+use hyper_util::server::conn::auto;
 use itertools::Itertools;
+use rustls_pki_types::pem::PemObject as _;
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::PrivateKeyDer;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio::time::timeout;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::TlsAcceptor;
+use tower_service::Service;
 use tracing::info;
 
 use crate::auth::load_or_generate_token;
@@ -32,6 +43,7 @@ use crate::serve_frontend;
 use crate::sparse_index::sparse_index;
 use crate::yank::set_yanked;
 use crate::yank::NotFound;
+use warp::http::Request;
 use warp::http::StatusCode;
 use warp::http::Uri;
 use warp::reject::Reject;
@@ -132,9 +144,10 @@ where
 /// `tls` is an optional `(cert_path, key_path)` PEM pair. When supplied,
 /// the server terminates TLS itself and serves HTTPS; when `None` (the
 /// default, unchanged behavior), it serves plain HTTP exactly as before.
-/// TLS is only supported when `binding` resolves to a plain address
-/// (`ServerBinding::Addr`) — serving TLS on a pre-bound `TcpListener` is
-/// not supported by the underlying warp TLS server and returns an error.
+/// TLS works with both a socket address and a pre-bound `TcpListener`.
+/// The PEM files are loaded up front, so an unreadable or invalid
+/// certificate/key is reported as an error before any connection is
+/// accepted.
 pub async fn serve(
     root: &Path,
     binding: impl Into<ServerBinding>,
@@ -189,7 +202,7 @@ pub async fn serve(
         .and(warp::path::tail())
         .and(warp::method())
         .and(warp::header::optional::<String>("Content-Type"))
-        .and(warp::addr::remote())
+        .and(remote_addr())
         .and(warp::body::stream())
         .and(warp::query::raw().or_else(|_| async { Ok::<(String,), Rejection>((String::new(),)) }))
         .and_then(
@@ -373,37 +386,123 @@ pub async fn serve(
         .or(rustup_dir)
         .or(index)
         .recover(handle_rejection);
-    // Despite the claim that this function "Returns [...] a Future that
-    // can be executed on any runtime." not even the call itself can
-    // happen outside of a tokio runtime. Boy.
-
-    match tls {
+    let listener = binding.into().to_listener().await?;
+    let tls = match tls {
         Some((cert_path, key_path)) => {
-            let addr = match binding.into() {
-                ServerBinding::Addr(addr) => addr,
-                ServerBinding::Listener(_) => {
-                    return Err(anyhow!(
-                        "TLS is not supported when serving on a pre-bound listener; \
-                         pass a socket address instead of a `TcpListener` to use --tls-cert/--tls-key"
-                    ))
+            let config = load_tls_config(&cert_path, &key_path)?;
+            info!("serving with TLS on https://{}", listener.local_addr()?);
+            Some(TlsAcceptor::from(config))
+        }
+        None => None,
+    };
+    run_server(listener, warp::service(routes), tls).await
+}
+
+/// How long a client may take to complete the TLS handshake before the
+/// connection is dropped, so stalled handshakes don't pile up.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The peer address of the connection a request arrived on.
+///
+/// Inserted into every request's extensions by [`run_server`]; warp's own
+/// `warp::addr::remote()` is only populated by `warp::serve`, which we
+/// can't use for TLS connections since warp 0.4 dropped TLS support.
+#[derive(Clone, Copy, Debug)]
+struct RemoteAddr(SocketAddr);
+
+/// Filter extracting the peer address of the connection, if known.
+fn remote_addr() -> impl Filter<Extract = (Option<SocketAddr>,), Error = Infallible> + Copy {
+    warp::ext::optional::<RemoteAddr>().map(|addr: Option<RemoteAddr>| addr.map(|addr| addr.0))
+}
+
+/// Load a PEM certificate chain and private key (PKCS#8, PKCS#1/RSA or
+/// SEC1/EC) into a rustls server config that offers HTTP/2 and HTTP/1.1
+/// via ALPN.
+fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>> {
+    let certs = CertificateDer::pem_file_iter(cert_path)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .with_context(|| {
+            format!(
+                "failed to read TLS certificate(s) from {}",
+                cert_path.display()
+            )
+        })?;
+    if certs.is_empty() {
+        return Err(anyhow!(
+            "no PEM certificates found in {}",
+            cert_path.display()
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .with_context(|| format!("failed to read TLS private key from {}", key_path.display()))?;
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("failed to configure TLS protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("invalid TLS certificate/private key pair")?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Accept connections on `listener` forever, optionally terminating TLS,
+/// and serve each one (HTTP/1.1 or HTTP/2) with `service`.
+async fn run_server<S>(listener: TcpListener, service: S, tls: Option<TlsAcceptor>) -> Result<()>
+where
+    S: Service<Request<Incoming>, Response = warp::reply::Response, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    loop {
+        let (stream, remote) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                // Mirrors warp's own server: accept errors (e.g. running out
+                // of file descriptors) are transient, so back off and retry.
+                tracing::error!("failed to accept connection: {}", err);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let service = service.clone();
+        let tls = tls.clone();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
+                request.extensions_mut().insert(RemoteAddr(remote));
+                service.clone().call(request)
+            });
+            let builder = auto::Builder::new(TokioExecutor::new());
+            let result = match tls {
+                Some(tls) => {
+                    let stream = match timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => {
+                            tracing::debug!("TLS handshake with {} failed: {}", remote, err);
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!("TLS handshake with {} timed out", remote);
+                            return;
+                        }
+                    };
+                    builder
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                }
+                None => {
+                    builder
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
                 }
             };
-            info!("serving with TLS on https://{}", addr);
-            warp::serve(routes)
-                .tls()
-                .cert_path(&cert_path)
-                .key_path(&key_path)
-                .run(addr)
-                .await;
-        }
-        None => {
-            warp::serve(routes)
-                .run_incoming(TcpListenerStream::new(binding.into().to_listener().await?))
-                .await;
-        }
+            if let Err(err) = result {
+                tracing::debug!("connection error with {}: {}", remote, err);
+            }
+        });
     }
-
-    Ok(())
 }
 
 /// Render the `GET /me` HTML page: a cargo config snippet, instructions
