@@ -16,9 +16,9 @@ $ cargo install crates-registry
 ```
 Also available in docker (recommended for serving use):
 ```bash
-$ docker run -d --name crates-registry -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:80 crates-registry:latest serve -s <server ip> --root-registry /registry 
+$ docker run -d --name crates-registry -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:80 crates-registry:latest serve -b 0.0.0.0:80 -s <server ip>:80 --root-registry /registry
 ```
-(Modify /path/to/registry port and server-IP as needed)
+(See [Serving](#serving) for what `-b` and `-s` do and how to adjust them.)
 
 ## Usage
 There are several possible uses:
@@ -31,7 +31,7 @@ Packing rust installations on the online side to serve later in the offline netw
 We download the rust installations in self-contained directories and pack the directory in tar file.
 packing example:
 ```bash
-$ crates-registry pack --pack-file packed_file.tar --rust-versions 1.67.1,04-03-2023-nightly --platforms x86_64-unknown-linux-gnu
+$ crates-registry pack --pack-file packed_file.tar --rust-versions 1.67.1,nightly-2023-03-04 --platforms x86_64-unknown-linux-gnu
 ```
 Run `crates-registry pack --help` for all available options.
 
@@ -40,16 +40,19 @@ Unpack the packed file that contains the rustup installations in the registry fo
 You can load the tar file through the UI at http://server-adress/manage-installations. Follow the instructions in the page.
 Another option is to load the tar file using the unpack command:
 ```bash
-$ crates-registry pack --packed-file /packed_file.tar --root-registry /path/to/registry/folder
+$ crates-registry unpack --packed-file /packed_file.tar --root-registry /path/to/registry/folder
 ```
 
 ### Serving
 The Crates Registry provides an HTTP server that can handle serving the crates and rustup installations fast and at scale.
 serving example:
 ```bash
-$ docker run -d --name crates-registry -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:80 crates-registry:latest serve -s <server ip> --root-registry /registry 
+$ docker run -d --name crates-registry -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:80 crates-registry:latest serve -b 0.0.0.0:80 -s <server ip>:80 --root-registry /registry
 ```
-(Modify /path/to/registry port and server-IP as needed)
+(Modify /path/to/mirror-folder, the port and `<server ip>` as needed.) `-b`/`--binding-addr` is the address the
+server listens on inside the container (default `0.0.0.0:5000`), so it must match the container side of `-p`.
+`-s`/`--server-addr` is the `ip:port` clients use to reach the server (so its port is the host side of `-p`);
+it is advertised to cargo unless `--public-url` is given (see [Public URL](#public-url-dns-name--reverse-proxy)).
 Run `crates-registry serve --help` for all available options.
 
 #### Serving over HTTPS
@@ -116,9 +119,16 @@ my-registry = { index = "sparse+https://crates.registry/index/" }
 ```
 Cargo should now be pointing to the correct location to use the mirror.
 
+Publishing and yanking need the server's shared token: run
+`cargo login --registry my-registry` and paste `Bearer <token>` (where to find
+the token is described under [Security / Deployment](#security--deployment)).
+The `/me` page shows a ready-made config snippet that names the registry
+`crates-registry` instead of `my-registry`; either name works as long as you use
+the same one in `cargo login`, `cargo publish` and `cargo yank`.
+
 #### Index protocols
 The index is served over both of cargo's protocols, using the server's public URL
-(`--public-url`, or the bind address by default):
+(`--public-url`, or derived from `--server-addr` by default):
 
 * **Sparse** (recommended, Cargo 1.68+): `sparse+<public-url>/index/`, e.g.
   `sparse+https://crates.registry/index/`. Cargo fetches only `config.json` and the
