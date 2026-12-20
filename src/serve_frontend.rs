@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use toml::Table;
 use tracing::error;
-use warp::hyper::Body;
 use warp::path::Tail;
 use warp::reply::Response;
 use warp::Filter;
@@ -195,7 +194,7 @@ pub fn serve_frontend(
             FRONTEND
                 .get_file(path.as_str())
                 .ok_or_else(warp::reject::not_found)
-                .map(|f| Response::new(Body::from(f.contents())))
+                .map(|f| Response::new(f.contents().into()))
         });
 
     let api = frontend_api(root, token);
