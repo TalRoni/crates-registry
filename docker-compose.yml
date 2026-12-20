@@ -6,7 +6,7 @@ services:
       - /path/to/folder:/folder
     environment:
       - RUST_LOG=info
-    command: "pack --rust-version 1.68.0 --platform x86_64-unknown-linux-gnu --pack-file /folder/packed_file.tar"
+    command: "pack --rust-versions 1.68.0 --platforms x86_64-unknown-linux-gnu --pack-file /folder/packed_file.tar"
   unpacking:
     image: crates-registry:latest
     volumes:
@@ -23,4 +23,4 @@ services:
       - RUST_LOG=info
     ports:
       - 80:80
-    command: "serve --root-registry /registry -s <server-ip>:80"
+    command: "serve --root-registry /registry -b 0.0.0.0:80 -s <server-ip>:80"
