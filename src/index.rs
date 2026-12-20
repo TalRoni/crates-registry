@@ -576,7 +576,10 @@ where
     // Add headers to response (except for Status, which is the "200 OK" line)
     for (key, val) in headers {
         if key == "Status" {
-            *resp.status_mut() = http::StatusCode::from_bytes(&val.as_bytes()[..3])?;
+            let code = val
+                .get(..3)
+                .with_context(|| format!("invalid CGI Status header: {val:?}"))?;
+            *resp.status_mut() = http::StatusCode::from_bytes(code.as_bytes())?;
         } else {
             resp.headers_mut().insert(
                 http::header::HeaderName::from_bytes(key.as_bytes())?,

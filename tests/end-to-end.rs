@@ -956,6 +956,19 @@ async fn tls_serving() {
     let errors: serde_json::Value = serde_json::from_str(&publish.text().await.unwrap()).unwrap();
     assert!(errors["errors"][0]["detail"].is_string());
 
+    // HTTP/2 is served over TLS as well.
+    let h2 = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap())
+        .http2_prior_knowledge()
+        .build()
+        .unwrap()
+        .get(format!("{base}/index/config.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h2.status(), StatusCode::OK);
+    assert_eq!(h2.version(), reqwest::Version::HTTP_2);
+
     // Plain HTTP against the TLS port gets no HTTP response.
     let plain = reqwest::Client::new()
         .get(format!("http://127.0.0.1:{port}/me"))
@@ -1034,4 +1047,21 @@ async fn oversized_uploads_are_rejected_before_reading_body() {
     )
     .await;
     assert!(status.starts_with("HTTP/1.1 413"), "{status}");
+}
+
+/// Plain-HTTP connections accept HTTP/2 with prior knowledge (h2c), as
+/// hyper 0.14's server did.
+#[tokio::test]
+async fn h2c_prior_knowledge_is_served() {
+    let (_handle, _reg_root, addr, _token) = serve_registry().await;
+    let response = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/index/config.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.version(), reqwest::Version::HTTP_2);
 }

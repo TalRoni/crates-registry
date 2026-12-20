@@ -13,6 +13,7 @@ use anyhow::Result;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
+use hyper_util::rt::TokioTimer;
 use hyper_util::server::conn::auto;
 use itertools::Itertools;
 use rustls_pki_types::pem::PemObject as _;
@@ -459,9 +460,21 @@ where
     loop {
         let (stream, remote) = match listener.accept().await {
             Ok(conn) => conn,
+            // A client that went away before we accepted it is not a
+            // server problem; just move on to the next connection.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                continue
+            }
             Err(err) => {
-                // Mirrors warp's own server: accept errors (e.g. running out
-                // of file descriptors) are transient, so back off and retry.
+                // Other accept errors (e.g. running out of file
+                // descriptors) are usually transient, so back off and retry.
                 tracing::error!("failed to accept connection: {}", err);
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
@@ -474,7 +487,10 @@ where
                 request.extensions_mut().insert(RemoteAddr(remote));
                 service.clone().call(request)
             });
-            let builder = auto::Builder::new(TokioExecutor::new());
+            let mut builder = auto::Builder::new(TokioExecutor::new());
+            // Give hyper a timer so its default HTTP/1 header read timeout
+            // (30s) is actually enforced against slow clients.
+            builder.http1().timer(TokioTimer::new());
             let result = match tls {
                 Some(tls) => {
                     let stream = match timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await {
