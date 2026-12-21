@@ -201,9 +201,12 @@ fn manifest_hashes(contents: &str) -> Vec<(PathBuf, String)> {
 /// * Any other file (except history files, `.sha256` files themselves and
 ///   [`checksum_optional`] ones) has no checksum and is rejected, as is a
 ///   `.sha256` file whose artifact is missing from the pack.
+/// * Every file listed in an incoming `mirror-*-history.toml` must be in
+///   the pack or already in `root`, which catches packs truncated at a tar
+///   entry boundary (those extract without error).
 ///
 /// All problems are collected so the error names every bad file.
-fn verify_checksums(staging: &Path, files: &[PathBuf]) -> Result<()> {
+fn verify_checksums(staging: &Path, root: &Path, files: &[PathBuf]) -> Result<()> {
     let staged: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
     let artifacts: Vec<&Path> = files
         .iter()
@@ -213,11 +216,13 @@ fn verify_checksums(staging: &Path, files: &[PathBuf]) -> Result<()> {
     let mut problems: Vec<(PathBuf, String)> = Vec::new();
     let mut bad: HashSet<PathBuf> = HashSet::new();
     let mut digests: HashMap<PathBuf, String> = HashMap::new();
-    let mut digest = |rel: &Path| -> Result<String> {
+    // `Err` holds a problem description (the file couldn't be read).
+    let mut digest = |rel: &Path| -> std::result::Result<String, String> {
         if let Some(d) = digests.get(rel) {
             return Ok(d.clone());
         }
-        let d = sha256_file(&staging.join(rel))?;
+        let d = sha256_file(&staging.join(rel))
+            .map_err(|e| format!("{}: unreadable ({e:#})", rel.display()))?;
         digests.insert(rel.to_path_buf(), d.clone());
         Ok(d)
     };
@@ -251,7 +256,14 @@ fn verify_checksums(staging: &Path, files: &[PathBuf]) -> Result<()> {
                 bad.insert(rel.to_path_buf());
             }
             Ok(expected) => {
-                let actual = digest(rel)?;
+                let actual = match digest(rel) {
+                    Ok(d) => d,
+                    Err(why) => {
+                        problems.push((rel.to_path_buf(), why));
+                        bad.insert(rel.to_path_buf());
+                        continue;
+                    }
+                };
                 if actual == expected {
                     verified.push(rel);
                 } else {
@@ -287,7 +299,13 @@ fn verify_checksums(staging: &Path, files: &[PathBuf]) -> Result<()> {
             continue;
         }
         if let Some(expected) = from_manifests.get(rel) {
-            let actual = digest(rel)?;
+            let actual = match digest(rel) {
+                Ok(d) => d,
+                Err(why) => {
+                    problems.push((rel.to_path_buf(), why));
+                    continue;
+                }
+            };
             if let Some((hash, manifest)) = expected.iter().find(|(h, _)| *h != actual) {
                 problems.push((
                     rel.to_path_buf(),
@@ -307,6 +325,50 @@ fn verify_checksums(staging: &Path, files: &[PathBuf]) -> Result<()> {
                     rel.display()
                 ),
             ));
+        }
+    }
+
+    // 4. A pack cut off at a tar entry boundary extracts without error but
+    //    is missing whole files. Every file a history lists must be in the
+    //    pack or already in the registry (a `.notfound` marker means
+    //    upstream didn't have it when packing).
+    for hist in files.iter().filter(|rel| is_history_file(rel)) {
+        let history = match read_history(&staging.join(hist)) {
+            Ok(h) => h,
+            Err(e) => {
+                problems.push((hist.clone(), format!("{}: {e:#}", hist.display())));
+                continue;
+            }
+        };
+        let mut listed: Vec<&String> = history.versions.values().flatten().collect();
+        listed.sort();
+        listed.dedup();
+        for entry in listed {
+            let rel = Path::new(entry.as_str());
+            let normal = rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !normal || rel.as_os_str().is_empty() {
+                problems.push((
+                    hist.clone(),
+                    format!("{}: invalid path {entry:?}", hist.display()),
+                ));
+                continue;
+            }
+            let notfound = with_suffix(rel, ".notfound");
+            let present = staged.contains(rel)
+                || staged.contains(notfound.as_path())
+                || root.join(rel).is_file()
+                || root.join(&notfound).is_file();
+            if !present {
+                problems.push((
+                    rel.to_path_buf(),
+                    format!(
+                        "{entry}: listed in {} but missing from the pack",
+                        hist.display()
+                    ),
+                ));
+            }
         }
     }
 
@@ -593,7 +655,7 @@ fn unpack_blocking(packed_file: &Path, root_registry: &Path) -> Result<()> {
             rel.display()
         );
     }
-    verify_checksums(staging.path(), &files)?;
+    verify_checksums(staging.path(), root_registry, &files)?;
 
     // Validate: decide what to do with every file before touching the registry.
     let mut plan = HashMap::new();
@@ -1395,6 +1457,53 @@ mod tests {
             )),
             "{msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn pack_truncated_at_an_entry_boundary_is_rejected() {
+        // Both a manifest-covered tarball and a file together with its
+        // `.sha256` vanish; only the history still mentions them.
+        let work = TempDir::new().unwrap();
+        let init = "rustup/archive/1.26.0/x86_64-unknown-linux-gnu/rustup-init";
+        let pack = realistic_pack(work.path(), "truncated", |f| {
+            f.retain(|(k, _)| k != SRC && !k.starts_with(init));
+            let history = history_for(&[X86, SRC, MANIFEST, init]);
+            set(f, HISTORY, &history);
+        });
+        let corrupt = assert_rejected_atomically(&pack).await;
+        let msg = corrupt.to_string();
+        assert!(
+            msg.contains(&format!("{SRC}: listed in {HISTORY} but missing")),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&format!("{init}: listed in {HISTORY} but missing")),
+            "{msg}"
+        );
+        assert_eq!(corrupt.0.len(), 2, "{msg}");
+    }
+
+    #[tokio::test]
+    async fn history_entry_already_in_registry_or_notfound_is_accepted() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        unpack(&realistic_pack(work.path(), "first", |_| {}), root.path())
+            .await
+            .unwrap();
+        // A later pack for another platform whose history also lists the
+        // shared rust-src (already in the registry, not in this pack) and a
+        // component upstream 404'd on (only its `.notfound` marker shipped).
+        let missing_upstream = "dist/2023-06-01/rustc-1.70.0-x86_64-unknown-linux-gnu.tar.xz";
+        let pack = make_pack(
+            work.path(),
+            "second",
+            &[
+                (ARM, "arm cargo".into()),
+                (HISTORY, history_for(&[ARM, SRC, missing_upstream])),
+            ],
+        );
+        unpack(&pack, root.path()).await.unwrap();
+        assert!(root.path().join(ARM).exists());
     }
 
     #[test]

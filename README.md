@@ -44,8 +44,8 @@ $ crates-registry unpack --packed-file /packed_file.tar --root-registry /path/to
 ```
 Before anything is copied into the registry, every file in the pack is checked against its SHA-256: channel manifests
 and `rustup-init` binaries against the `.sha256` file shipped next to them, and component tarballs against the hash
-listed in the (verified) channel manifest. If any file is corrupt or truncated, has no checksum, or a `.sha256` file's
-artifact is missing, the whole unpack is rejected with an error naming every bad file, and the registry and its
+listed in the (verified) channel manifest. If any file is corrupt or truncated, has no checksum, a `.sha256` file's
+artifact is missing, or a file listed in the pack's `mirror-*-history.toml` is in neither the pack nor the registry, the whole unpack is rejected with an error naming every bad file, and the registry and its
 `mirror-*-history.toml` files stay untouched (`PUT /api/load-pack-file` returns `400` with the same message).
 Re-copy the pack file and unpack it again. (`rustup/release-stable.toml` has no upstream checksum and is exempt.)
 
