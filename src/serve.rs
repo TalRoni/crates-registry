@@ -164,7 +164,6 @@ pub async fn serve(
         )
     })?);
 
-    let frontend = serve_frontend(root, token.clone());
     let crates_folder = Arc::new(root.join("crates"));
     let index_folder = root.join("index");
     let git_index = Arc::new(
@@ -182,6 +181,9 @@ pub async fn serve(
     migrate_legacy_paths(&git_index, &crates_folder)
         .await
         .context("failed to migrate crate paths to lowercase")?;
+
+    // `/api/load-pack-file` merges packed crates into this index (#63).
+    let frontend = serve_frontend(root, token.clone(), git_index.clone());
 
     // `GET /me`: onboarding page with the cargo config snippet and
     // instructions for obtaining the shared token so a user can

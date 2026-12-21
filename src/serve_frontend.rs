@@ -15,8 +15,9 @@ use warp::reply::Response;
 use warp::Filter;
 
 use crate::auth::with_auth;
+use crate::index::Index;
+use crate::pack::unpack_with_index;
 use crate::serve::ServerError;
-use crate::unpack;
 
 static FRONTEND: Dir<'_> = include_dir!("$OUT_DIR/frontend_dist_folder/");
 
@@ -108,6 +109,7 @@ fn available_versions(root: &Path) -> Result<Versions> {
 fn frontend_api(
     root: &Path,
     token: Arc<String>,
+    index: Arc<Index>,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
     let path_for_platforms = root.to_path_buf();
     let available_platforms = warp::path("api")
@@ -140,7 +142,8 @@ fn frontend_api(
     // token as `/api/v1/crates/new`, and the body is capped at
     // `MAX_PACK_FILE_BYTES` to bound memory use (see issue #29). The
     // actual unpack runs via `tokio::task::spawn_blocking` (src/pack.rs)
-    // so it doesn't block the async executor.
+    // so it doesn't block the async executor. Crates carried by the pack
+    // (#63) are merged into the server's index under its publish lock.
     let load_pack_file = warp::path("api")
         .and(warp::path("load-pack-file"))
         .and(warp::put())
@@ -151,6 +154,7 @@ fn frontend_api(
         .and_then(move |data: Bytes, content_type: Option<String>| {
             // FIXME() - Stream the body to file without load the whole file in the memory.
             let path_for_loading = path_for_loading.clone();
+            let index = index.clone();
             async move {
                 if !matches!(content_type, Some(file_type) if file_type == "application/x-tar") {
                     error!("Invalid content type. support only tar files (application/x-tar)");
@@ -165,7 +169,7 @@ fn frontend_api(
                     error!("error writing file: {}", e);
                     warp::reject::reject()
                 })?;
-                unpack(tmp.path(), &path_for_loading)
+                unpack_with_index(tmp.path(), &path_for_loading, Some(index))
                     .await
                     .map_err(|e| warp::reject::custom(ServerError(anyhow!(e))))?;
                 Ok(warp::reply())
@@ -180,6 +184,7 @@ fn frontend_api(
 pub fn serve_frontend(
     root: &Path,
     token: Arc<String>,
+    index: Arc<Index>,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
     let home_page = warp::path::end().and(warp::get()).and_then(|| async {
         FRONTEND
@@ -197,6 +202,6 @@ pub fn serve_frontend(
                 .map(|f| Response::new(f.contents().into()))
         });
 
-    let api = frontend_api(root, token);
+    let api = frontend_api(root, token, index);
     home_page.or(api).or(static_files)
 }

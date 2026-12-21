@@ -215,9 +215,11 @@ pub async fn download(
 
     let mut res = Ok(());
     for _ in 0..=retries {
-        res = match one_download(client, url, path, hash, user_agent).await {
-            Ok(_) => break,
-            Err(e) => Err(e),
+        // Keep the result of the *last* attempt: a retry that succeeds
+        // must not report the error of an earlier failed attempt.
+        res = one_download(client, url, path, hash, user_agent).await;
+        if res.is_ok() {
+            break;
         }
     }
 

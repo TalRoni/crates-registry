@@ -22,7 +22,7 @@ $ docker run -d --name crates-registry -e RUST_LOG=info -v /path/to/mirror-folde
 
 ## Usage
 There are several possible uses:
-* [Packing](#packing) - Pack rust installation in the online network.
+* [Packing](#packing) - Pack rust installation (and the crates a project needs) in the online network.
 * [Unpacking](#unpacking) - Unpacking new rust installation into the registry folder (also possible through the UI).
 * [Serving](#serving) - Serve the registry in your offline network.
 
@@ -34,6 +34,22 @@ packing example:
 $ crates-registry pack --pack-file packed_file.tar --rust-versions 1.67.1,nightly-2023-03-04 --platforms x86_64-unknown-linux-gnu
 ```
 Run `crates-registry pack --help` for all available options.
+
+#### Packing crates
+A pack can also carry crates.io crates, so one pack file (and one tool) mirrors both the toolchain and the
+dependencies a project needs. `--crates-lockfile` takes a project's `Cargo.lock` (can be repeated) and packs every
+locked crates.io crate; git and path dependencies are skipped with a warning. `--crates` adds individual crates as
+`name@version`. Each `.crate` file is downloaded from crates.io (honouring `--threads` and `--retries`) and verified
+against the checksum in its crates.io index entry and in `Cargo.lock`, and is packed together with that index entry:
+```bash
+$ crates-registry pack --pack-file packed_file.tar --rust-versions 1.70.0 --platforms x86_64-unknown-linux-gnu --crates-lockfile Cargo.lock
+```
+`--no-toolchains` packs only the crates:
+```bash
+$ crates-registry pack --pack-file crates.tar --no-toolchains --crates-lockfile Cargo.lock --crates serde@1.0.190
+```
+(`--crates-index` and `--crates-download` point at a different sparse index / download location, e.g. a crates.io
+mirror.)
 
 ### Unpacking
 Unpack the packed file that contains the rustup installations in the registry folder.
@@ -48,6 +64,15 @@ listed in the (verified) channel manifest. If any file is corrupt or truncated, 
 artifact is missing, or a file listed in the pack's `mirror-*-history.toml` is in neither the pack nor the registry, the whole unpack is rejected with an error naming every bad file, and the registry and its
 `mirror-*-history.toml` files stay untouched (`PUT /api/load-pack-file` returns `400` with the same message).
 Re-copy the pack file and unpack it again. (`rustup/release-stable.toml` has no upstream checksum and is exempt.)
+
+Crates in the pack are checked against the `cksum` of their index entry in the same pass, and a corrupt or missing
+`.crate` rejects the whole pack the same way. They are then added to the registry like a publish: under the same
+lock as publish/yank, `.crate` files first, then the index files, then a single git commit (rolled back if it
+fails), so they are served over both the git and the sparse index right away. Versions the registry already has
+with the same checksum are skipped, so re-unpacking a pack or unpacking over crates that are already there never
+duplicates or overwrites a version. A version that exists with a *different* checksum, or a crate whose name only
+differs in case or `-`/`_` from an existing one, rejects the whole pack. A pack that adds nothing new is rejected
+with an "already exist" error.
 
 ### Serving
 The Crates Registry provides an HTTP server that can handle serving the crates and rustup installations fast and at scale.

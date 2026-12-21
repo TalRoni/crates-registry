@@ -3,6 +3,7 @@ mod cli;
 mod download;
 mod index;
 mod pack;
+mod pack_crates;
 mod public_url;
 mod publish;
 mod rustup;

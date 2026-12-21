@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tokio::spawn;
 use tokio::task::JoinHandle;
 
-use crates_registry::{load_or_generate_token, serve, PublicUrl};
+use crates_registry::{load_or_generate_token, serve, unpack, PublicUrl};
 
 const REGISTRY: &str = "e2e-test-registry";
 
@@ -1126,4 +1126,201 @@ async fn h2c_prior_knowledge_is_served() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.version(), reqwest::Version::HTTP_2);
+}
+
+// ---- Issue #63: crates carried in pack files ----
+
+/// Build a real `.crate` for a tiny library `name`@0.1.0 exporting
+/// `packed_fn`, with `cargo package`. Returns its bytes.
+async fn build_crate_file(home: &Path, dir: &Path, name: &str) -> Vec<u8> {
+    let lib = dir.join(name);
+    cargo(
+        home,
+        [
+            "init",
+            "--vcs",
+            "none",
+            "--lib",
+            "--name",
+            name,
+            lib.to_str().unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    std::fs::write(lib.join("src").join("lib.rs"), "pub fn packed_fn() {}\n").unwrap();
+    let target = dir.join(format!("{name}-target"));
+    let lib_manifest = lib.join("Cargo.toml");
+    let home = home.to_path_buf();
+    let status = tokio::task::spawn_blocking({
+        let target = target.clone();
+        move || {
+            Command::new("cargo")
+                .env("CARGO_HOME", &home)
+                .env("CARGO_TARGET_DIR", &target)
+                .args(["package", "--no-verify", "--allow-dirty", "--manifest-path"])
+                .arg(&lib_manifest)
+                .status()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(status.success(), "cargo package failed");
+    std::fs::read(target.join("package").join(format!("{name}-0.1.0.crate"))).unwrap()
+}
+
+/// A pack carrying `name`@0.1.0 (`crate_data`) and its index entry, in the
+/// `crates-pack/` layout `crates-registry pack --crates-lockfile` writes.
+fn crate_pack_tar(name: &str, crate_data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let entry = serde_json::json!({
+        "name": name, "vers": "0.1.0", "deps": [],
+        "cksum": format!("{:x}", Sha256::digest(crate_data)),
+        "features": {}, "yanked": false, "links": null,
+    })
+    .to_string();
+    // Names of 4+ characters: `<ab>/<cd>/<name>`.
+    let prefix = format!("{}/{}", &name[..2], &name[2..4]);
+    let index_path = format!("crates-pack/index/{prefix}/{name}");
+    let crate_path = format!("crates-pack/crates/{prefix}/{name}-0.1.0.crate");
+    pack_tar(&[
+        (index_path.as_str(), entry.as_bytes()),
+        (crate_path.as_str(), crate_data),
+    ])
+}
+
+/// A binary crate depending on `name` from the test registry; `cargo
+/// check` must resolve and download it.
+async fn consume_packed_crate(home: &Path, dir: &Path, name: &str) {
+    let my_bin = dir.join("consumer");
+    let cargo_toml = my_bin.join("Cargo.toml");
+    cargo_init(home, ["--bin", my_bin.to_str().unwrap()])
+        .await
+        .unwrap();
+    append(
+        &cargo_toml,
+        format!("{name} = {{ version = \"0.1.0\", registry = \"{REGISTRY}\" }}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        my_bin.join("src").join("main.rs"),
+        format!("fn main() {{ {}::packed_fn(); }}\n", name.replace('-', "_")),
+    )
+    .unwrap();
+    cargo(
+        home,
+        ["check", "--manifest-path", cargo_toml.to_str().unwrap()],
+    )
+    .await
+    .unwrap();
+}
+
+/// `PUT /api/load-pack-file` with crates makes them resolvable and
+/// downloadable by cargo over the sparse index; re-uploading the same pack
+/// changes nothing.
+#[tokio::test]
+async fn load_pack_file_with_crates_is_consumable_over_sparse() {
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+    let src_root = tempdir().unwrap();
+    let src_root = src_root.path();
+    let home = setup_cargo_home(src_root, Locator::Sparse(addr), &token).unwrap();
+    let data = build_crate_file(&home, src_root, "packed-lib").await;
+    let tar = crate_pack_tar("packed-lib", &data);
+
+    let client = reqwest::Client::new();
+    let put = |body: Vec<u8>| {
+        client
+            .put(format!("http://{addr}/api/load-pack-file"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/x-tar")
+            .body(body)
+            .send()
+    };
+    let response = put(tar.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        index_is_clean(reg_root.path()),
+        "unpacked crate not committed"
+    );
+
+    consume_packed_crate(&home, src_root, "packed-lib").await;
+
+    // Idempotent: the same pack again is rejected as already present and
+    // the index entry is not duplicated.
+    let response = put(tar).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("already exist"), "{body}");
+    let index = std::fs::read_to_string(reg_root.path().join("index/pa/ck/packed-lib")).unwrap();
+    assert_eq!(index.lines().count(), 1, "{index}");
+
+    // A corrupt crate is rejected with 400 and nothing is added.
+    let mut bad = data.clone();
+    bad[100] ^= 0x01;
+    let tar = crate_pack_tar("other-lib", &data);
+    let corrupt = {
+        // `other-lib`'s index entry, but the crate bytes flipped.
+        let mut archive = tar::Archive::new(tar.as_slice());
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+            files.push((
+                path.clone(),
+                if path.ends_with(".crate") {
+                    bad.clone()
+                } else {
+                    buf
+                },
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, d)| (p.as_str(), d.as_slice()))
+            .collect();
+        pack_tar(&refs)
+    };
+    let response = put(corrupt).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("SHA-256 mismatch"), "{body}");
+    assert!(!reg_root.path().join("index/ot").exists());
+    assert!(!reg_root.path().join("crates/ot").exists());
+}
+
+/// `crates-registry unpack` into a fresh registry, then `serve`: the
+/// crates are consumable over the git index (and `config.json` is written
+/// on startup).
+#[tokio::test]
+async fn cli_unpack_with_crates_then_serve_is_consumable_over_git() {
+    let src_root = tempdir().unwrap();
+    let src_root = src_root.path();
+
+    let root = tempdir().unwrap();
+    let pack_file = src_root.join("pack.tar");
+    let listener = get_listener_in_available_port().await;
+    let addr = listener.local_addr().unwrap();
+    let token_file = root.path().join("token.txt");
+    let token = load_or_generate_token(&token_file).unwrap();
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), &token).unwrap();
+
+    let data = build_crate_file(&home, src_root, "cli-packed").await;
+    std::fs::write(&pack_file, crate_pack_tar("cli-packed", &data)).unwrap();
+    unpack(&pack_file, root.path()).await.unwrap();
+    assert!(root
+        .path()
+        .join("crates/cl/i-/cli-packed-0.1.0.crate")
+        .is_file());
+
+    let path = root.path().to_owned();
+    let _handle = spawn(async move {
+        serve(&path, listener, addr, &token_file, None)
+            .await
+            .unwrap()
+    });
+    consume_packed_crate(&home, src_root, "cli-packed").await;
+    assert!(index_is_clean(root.path()));
 }
