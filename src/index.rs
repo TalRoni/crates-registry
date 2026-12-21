@@ -213,7 +213,28 @@ impl Index {
     where
         P: Into<PathBuf>,
     {
-        let root: PathBuf = root.into();
+        let mut index = Self::open_repository(root.into())?;
+        index.ensure_has_commit().await?;
+        index.ensure_config(public_url).await?;
+        index.update_server_info()?;
+
+        Ok(index)
+    }
+
+    /// Open (or create) the index at `root` without touching its
+    /// `config.json`, for writers that don't know the public URL, such as
+    /// the `unpack` CLI adding packed crates (#63). `serve` writes
+    /// `config.json` on its next start.
+    pub(crate) async fn open_without_config<P>(root: P) -> Result<Self>
+    where
+        P: Into<PathBuf>,
+    {
+        let mut index = Self::open_repository(root.into())?;
+        index.ensure_has_commit().await?;
+        Ok(index)
+    }
+
+    fn open_repository(root: PathBuf) -> Result<Self> {
         {
             let mut config = GitConfig::open_default()?;
             if let Err(err) = config.set_str("safe.directory", &format!("{}", root.display())) {
@@ -240,16 +261,11 @@ impl Index {
             }
         };
 
-        let mut index = Index {
+        Ok(Index {
             root,
             repository: Mutex::new(repository),
             publish_lock: Mutex::new(()),
-        };
-        index.ensure_has_commit().await?;
-        index.ensure_config(public_url).await?;
-        index.update_server_info()?;
-
-        Ok(index)
+        })
     }
 
     /// Acquire the lock serializing publishes to this index (see

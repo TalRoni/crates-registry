@@ -388,7 +388,7 @@ pub(crate) fn write_file_atomically(path: &Path, data: &[u8]) -> Result<()> {
 
 /// Best effort: remove `dir` and its ancestors below `root` as long as
 /// they are empty (`remove_dir` refuses to remove non-empty ones).
-fn remove_empty_dirs(dir: &Path, root: &Path) {
+pub(crate) fn remove_empty_dirs(dir: &Path, root: &Path) {
     let mut dir = Some(dir);
     while let Some(current) = dir.filter(|d| d.starts_with(root) && *d != root) {
         if std::fs::remove_dir(current).is_err() {
@@ -402,7 +402,7 @@ fn remove_empty_dirs(dir: &Path, root: &Path) {
 /// index file to `previous_index` (or remove it if it did not exist
 /// before) and, if this publish wrote it, remove the crate file. Failures
 /// are logged, as there is nothing better to do with them at this point.
-fn rollback_publish(
+pub(crate) fn rollback_publish(
     crate_meta_path: &Path,
     previous_index: Option<&str>,
     crate_file_path: Option<&Path>,
@@ -512,7 +512,7 @@ fn recorded_crate_name(path: &Path) -> Result<Option<String>> {
 /// inspected: [`crate_path`] depends on (at most) the first four
 /// characters of the lowercased name, so we enumerate all `-`/`_`
 /// variants of those (at most 16 directories).
-fn find_conflicting_crate(index_root: &Path, name: &str) -> Result<Option<String>> {
+pub(crate) fn find_conflicting_crate(index_root: &Path, name: &str) -> Result<Option<String>> {
     let lower = name.to_ascii_lowercase();
     let normalized = normalized_crate_name(name);
     let prefix_len = match lower.len() {

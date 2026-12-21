@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -13,13 +13,34 @@ use tracing::{debug, info};
 
 use crate::{
     cli::PackArgs,
+    index::Index,
+    pack_crates::{
+        collect_crates, is_crates_pack_path, plan_crates, rollback_crates, verify_crates,
+        write_crates, PackedCrate, CRATES_PACK_DIR,
+    },
+    publish::migrate_legacy_paths,
     rustup::{download_latest, download_pinned_rust_version, ChannelHistoryFile},
 };
 
 pub async fn pack(pack_args: PackArgs) -> Result<()> {
+    if pack_args.no_toolchains
+        && pack_args.crates.is_empty()
+        && pack_args.crates_lockfiles.is_empty()
+    {
+        bail!("--no-toolchains needs crates to pack (--crates-lockfile and/or --crates)");
+    }
     let root_registry = TempDir::new()?;
     debug!("Root registry: {}", root_registry.path().display());
-    if !pack_args.rust_versions.is_empty() {
+    // Resolve and download the crates first: a typo in a crate list or a
+    // bad lockfile fails fast instead of after a multi-GB toolchain
+    // download.
+    let crates = collect_crates(root_registry.path(), &pack_args).await?;
+    if crates > 0 {
+        info!("Packed {crates} crate version(s)");
+    }
+    if pack_args.no_toolchains {
+        // Crates only.
+    } else if !pack_args.rust_versions.is_empty() {
         download_pinned_rust_version(root_registry.path(), &pack_args).await?;
     } else {
         download_latest(root_registry.path(), &pack_args).await?;
@@ -41,9 +62,11 @@ pub async fn pack(pack_args: PackArgs) -> Result<()> {
 
 /// Serializes unpacks within this process (a concurrent `unpack` CLI run
 /// against the same root as a running server is not covered), so two concurrent
-/// `/api/load-pack-file` uploads can't interleave their validate/commit
+/// `/api/load-pack-file` uploads can't interleave their plan/commit
 /// phases (e.g. both deciding a file is "new" and both moving it in).
-static UNPACK_LOCK: Mutex<()> = Mutex::new(());
+/// Extraction and checksum verification run before it is taken. An async
+/// mutex, as it is held across the git commit of unpacked crates.
+static UNPACK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The registry already has a toolchain file at this path and the pack
 /// would change it. Published toolchain versions are immutable (issue #5).
@@ -55,10 +78,11 @@ static UNPACK_LOCK: Mutex<()> = Mutex::new(());
 )]
 pub struct AlreadyExistsConflict(pub Vec<String>);
 
-/// Every toolchain file and history entry in the pack is already present.
+/// Every toolchain file, history entry and crate version in the pack is
+/// already present.
 #[derive(Debug, Error)]
 #[error(
-    "the toolchain version(s) in this pack file already exist in the registry; \
+    "the toolchain version(s) and crate(s) in this pack file already exist in the registry; \
      nothing new to unpack"
 )]
 pub struct AlreadyPublished;
@@ -112,7 +136,7 @@ fn checksum_optional(rel: &Path) -> bool {
 
 /// SHA-256 of a file as lowercase hex, hashed in chunks so multi-GB
 /// toolchain archives are never read into memory at once.
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut reader = BufReader::new(
         File::open(path).with_context(|| format!("failed to open {}", path.display()))?,
     );
@@ -205,8 +229,9 @@ fn manifest_hashes(contents: &str) -> Vec<(PathBuf, String)> {
 ///   the pack or already in `root`, which catches packs truncated at a tar
 ///   entry boundary (those extract without error).
 ///
-/// All problems are collected so the error names every bad file.
-fn verify_checksums(staging: &Path, root: &Path, files: &[PathBuf]) -> Result<()> {
+/// All problems are collected (as `(path, message)`) so the error names
+/// every bad file.
+fn checksum_problems(staging: &Path, root: &Path, files: &[PathBuf]) -> Vec<(PathBuf, String)> {
     let staged: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
     let artifacts: Vec<&Path> = files
         .iter()
@@ -372,11 +397,7 @@ fn verify_checksums(staging: &Path, root: &Path, files: &[PathBuf]) -> Result<()
         }
     }
 
-    if problems.is_empty() {
-        return Ok(());
-    }
-    problems.sort();
-    Err(CorruptPack(problems.into_iter().map(|(_, msg)| msg).collect()).into())
+    problems
 }
 
 /// What a staged (extracted) file means for the live registry.
@@ -440,8 +461,13 @@ fn is_major_minor(channel: &str) -> bool {
 
 /// Only these areas of the registry root may be written by an unpack; the
 /// rest of the root (`index/`, `crates/`, `token.txt`, ...) is off limits.
+/// `crates-pack/` is never copied as-is: its crates are verified and merged
+/// into `index/` and `crates/` the way publish writes them (#63).
 fn is_allowed_pack_path(rel: &Path) -> bool {
-    is_history_file(rel) || rel.starts_with("dist") || rel.starts_with("rustup")
+    is_history_file(rel)
+        || rel.starts_with("dist")
+        || rel.starts_with("rustup")
+        || is_crates_pack_path(rel)
 }
 
 /// Every existing ancestor of `rel` inside `root` must be a real directory
@@ -619,27 +645,27 @@ fn commit_tree(
     Ok(())
 }
 
-/// Synchronous, blocking implementation of the unpack. Kept separate from
-/// `unpack()` so it can be run on a blocking thread pool via
-/// `tokio::task::spawn_blocking` instead of blocking the async executor.
-///
-/// The pack is first extracted into a staging directory inside
-/// `root_registry` (same filesystem, so moves are single renames), then
-/// validated as a whole before anything in the registry is touched:
-///
-/// * every file is checked against its `.sha256` or the channel manifest
-///   that lists it; a corrupt, truncated or unchecksummed file rejects the
-///   whole pack with a [`CorruptPack`] error naming every bad file (#61);
-/// * a version file that already exists with different content rejects the
-///   whole pack with an "already exist" error;
-/// * a pack that adds nothing new (a re-publish of what's already there) is
-///   rejected with an "already exist" error;
-/// * history files are merged, never replaced, so unpacking a new platform
-///   for an existing version keeps the platforms unpacked before (issue #5).
-fn unpack_blocking(packed_file: &Path, root_registry: &Path) -> Result<()> {
-    fs::create_dir_all(root_registry)?;
-    let _guard = UNPACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+/// A pack extracted into a staging directory inside the registry root
+/// (same filesystem, so moves are single renames) and fully verified.
+struct StagedPack {
+    staging: TempDir,
+    /// Toolchain files (`dist/`, `rustup/`, history files), sorted.
+    files: Vec<PathBuf>,
+    /// Verified crates from `crates-pack/`.
+    crates: Vec<PackedCrate>,
+}
 
+/// Extract `packed_file` and verify it as a whole before anything in the
+/// registry is touched (blocking):
+///
+/// * only toolchain areas and `crates-pack/` may appear in the pack;
+/// * every toolchain file is checked against its `.sha256` or the channel
+///   manifest that lists it, and every packed crate against the `cksum`
+///   of its index entry; a corrupt, truncated or unchecksummed file
+///   rejects the whole pack with a [`CorruptPack`] error naming every bad
+///   file (#61, #63).
+fn stage_and_verify(packed_file: &Path, root_registry: &Path) -> Result<StagedPack> {
+    fs::create_dir_all(root_registry)?;
     let staging = tempfile::Builder::new()
         .prefix(".unpack-staging-")
         .tempdir_in(root_registry)?;
@@ -651,38 +677,69 @@ fn unpack_blocking(packed_file: &Path, root_registry: &Path) -> Result<()> {
     files.sort();
     if let Some(rel) = files.iter().find(|rel| !is_allowed_pack_path(rel)) {
         bail!(
-            "pack file contains {}, outside of the toolchain areas (dist/, rustup/, mirror-*-history.toml)",
+            "pack file contains {}, outside of the toolchain areas (dist/, rustup/, \
+             mirror-*-history.toml) and {CRATES_PACK_DIR}/",
             rel.display()
         );
     }
-    verify_checksums(staging.path(), root_registry, &files)?;
+    let (crate_files, files): (Vec<PathBuf>, Vec<PathBuf>) =
+        files.into_iter().partition(|rel| is_crates_pack_path(rel));
+    let mut problems = checksum_problems(staging.path(), root_registry, &files);
+    let (crates, crate_problems) = verify_crates(staging.path(), &crate_files);
+    problems.extend(crate_problems);
+    if !problems.is_empty() {
+        problems.sort();
+        return Err(CorruptPack(problems.into_iter().map(|(_, msg)| msg).collect()).into());
+    }
+    Ok(StagedPack {
+        staging,
+        files,
+        crates,
+    })
+}
 
-    // Validate: decide what to do with every file before touching the registry.
+/// What unpacking the toolchain part of a pack will do.
+struct ToolchainPlan {
+    plan: HashMap<PathBuf, FileAction>,
+    merged_histories: Vec<(PathBuf, String)>,
+    /// New immutable version files plus new history entries.
+    new_items: usize,
+}
+
+/// Decide what to do with every staged toolchain file (blocking, touches
+/// nothing):
+///
+/// * a version file that already exists with different content rejects
+///   the whole pack with an "already exist" error;
+/// * history files are merged, never replaced, so unpacking a new platform
+///   for an existing version keeps the platforms unpacked before (issue #5).
+fn plan_toolchain(staged: &StagedPack, root_registry: &Path) -> Result<ToolchainPlan> {
+    let staging = staged.staging.path();
     let mut plan = HashMap::new();
     let mut conflicts = Vec::new();
     let mut histories = Vec::new();
     let mut new_version_files = 0usize;
-    for rel in files {
-        let dest = root_registry.join(&rel);
-        check_destination(root_registry, &rel)?;
-        if is_history_file(&rel) {
+    for rel in &staged.files {
+        let dest = root_registry.join(rel);
+        check_destination(root_registry, rel)?;
+        if is_history_file(rel) {
             histories.push(rel);
             continue;
         }
         let action = if !dest.exists() {
-            if !is_pointer_file(&rel) {
+            if !is_pointer_file(rel) {
                 new_version_files += 1;
             }
             FileAction::New
-        } else if files_equal(&staging.path().join(&rel), &dest)? {
+        } else if files_equal(&staging.join(rel), &dest)? {
             FileAction::Identical
-        } else if is_pointer_file(&rel) {
+        } else if is_pointer_file(rel) {
             FileAction::ReplacePointer
         } else {
             conflicts.push(rel.display().to_string());
             continue;
         };
-        plan.insert(rel, action);
+        plan.insert(rel.clone(), action);
     }
     if !conflicts.is_empty() {
         return Err(AlreadyExistsConflict(conflicts).into());
@@ -691,8 +748,8 @@ fn unpack_blocking(packed_file: &Path, root_registry: &Path) -> Result<()> {
     let mut merged_histories = Vec::new();
     let mut new_history_entries = 0usize;
     for rel in histories {
-        let incoming = read_history(&staging.path().join(&rel))?;
-        let dest = root_registry.join(&rel);
+        let incoming = read_history(&staging.join(rel))?;
+        let dest = root_registry.join(rel);
         let mut existing = if dest.exists() {
             read_history(&dest)?
         } else {
@@ -703,18 +760,31 @@ fn unpack_blocking(packed_file: &Path, root_registry: &Path) -> Result<()> {
         new_history_entries += merge_history(&mut existing, incoming);
         merged_histories.push((dest, toml::to_string_pretty(&existing)?));
     }
+    Ok(ToolchainPlan {
+        plan,
+        merged_histories,
+        new_items: new_version_files + new_history_entries,
+    })
+}
 
-    if new_version_files == 0 && new_history_entries == 0 {
-        return Err(AlreadyPublished.into());
-    }
-
-    // Commit in three passes so readers never see a reference to a file
-    // that isn't there yet: (1) immutable version files, (2) "latest"
-    // pointer files (sorted, so each manifest's `.sha256` follows it
-    // immediately), (3) history files.
-    for entry in fs::read_dir(staging.path())? {
+/// Move the planned toolchain files into the registry (blocking). Commits
+/// in three passes so readers never see a reference to a file that isn't
+/// there yet: (1) immutable version files, (2) "latest" pointer files
+/// (sorted, so each manifest's `.sha256` follows it immediately), (3)
+/// history files. `crates-pack/` is left alone; its crates were merged
+/// separately.
+fn commit_toolchain(staging: &Path, root_registry: &Path, plan: ToolchainPlan) -> Result<()> {
+    let ToolchainPlan {
+        plan,
+        merged_histories,
+        ..
+    } = plan;
+    for entry in fs::read_dir(staging)? {
         let rel = PathBuf::from(entry?.file_name());
-        commit_tree(staging.path(), &rel, root_registry, &plan)?;
+        if is_crates_pack_path(&rel) {
+            continue;
+        }
+        commit_tree(staging, &rel, root_registry, &plan)?;
     }
     let mut pointers: Vec<&PathBuf> = plan
         .iter()
@@ -729,11 +799,145 @@ fn unpack_blocking(packed_file: &Path, root_registry: &Path) -> Result<()> {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        move_file(&staging.path().join(rel), &dst)?;
+        move_file(&staging.join(rel), &dst)?;
     }
     for (dest, contents) in merged_histories {
         write_atomic(&dest, &contents)?;
     }
+    Ok(())
+}
+
+/// Unpack a pack file (toolchains and/or crates) into `root_registry`.
+///
+/// 1. The pack is extracted and verified as a whole ([`stage_and_verify`]),
+///    on the blocking pool so the async executor isn't blocked.
+/// 2. Under [`UNPACK_LOCK`] and, if the pack carries crates, the index
+///    publish lock ([`Index::lock_publish`], shared with publish and yank),
+///    every toolchain file and crate is planned before anything is written:
+///    a conflicting toolchain file ([`AlreadyExistsConflict`]) or crate
+///    version ([`crate::pack_crates::CrateConflict`]) rejects the pack, and
+///    a pack that adds nothing new is rejected with [`AlreadyPublished`].
+///    Crate versions already in the registry with the same checksum are
+///    skipped.
+/// 3. Crates are merged like a publish (#43): `.crate` files, then index
+///    files atomically, then one git commit; on failure the crate changes
+///    are rolled back. Then the toolchain files are moved in.
+///
+/// `index` is the server's index when called from `/api/load-pack-file`;
+/// the CLI passes `None` and the index at `<root>/index` is opened only if
+/// the pack carries crates (toolchain-only packs never touch it).
+///
+/// The work runs on its own task: if an HTTP client disconnects, warp
+/// drops the handler's future, and we must not be cancelled between
+/// writing crates and committing (or rolling back) the index.
+pub(crate) async fn unpack_with_index(
+    packed_file: &Path,
+    root_registry: &Path,
+    index: Option<Arc<Index>>,
+) -> Result<()> {
+    tokio::spawn(unpack_task(
+        packed_file.to_path_buf(),
+        root_registry.to_path_buf(),
+        index,
+    ))
+    .await
+    .context("unpack task failed")?
+}
+
+async fn unpack_task(packed_file: PathBuf, root: PathBuf, index: Option<Arc<Index>>) -> Result<()> {
+    let staged = {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || stage_and_verify(&packed_file, &root)).await??
+    };
+
+    let _unpack_guard = UNPACK_LOCK.lock().await;
+    let crates_folder = root.join("crates");
+    let index = match (index, staged.crates.is_empty()) {
+        (_, true) => None,
+        (Some(index), false) => Some(index),
+        (None, false) => {
+            let index = Index::open_without_config(root.join("index"))
+                .await
+                .context("failed to open the crate index")?;
+            // Like `serve` on startup: move pre-#48 mixed-case files to
+            // the lowercase layout the merge below writes to.
+            migrate_legacy_paths(&index, &crates_folder)
+                .await
+                .context("failed to migrate crate paths to lowercase")?;
+            Some(Arc::new(index))
+        }
+    };
+    let publish_guard = match &index {
+        Some(index) => Some(index.lock_publish().await),
+        None => None,
+    };
+    let index_root = index.as_ref().map(|i| i.root().to_path_buf());
+
+    let (staged, toolchain_plan, crate_plan) = {
+        let root = root.clone();
+        let index_root = index_root.clone();
+        let crates_folder = crates_folder.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut staged = staged;
+            let toolchain_plan = plan_toolchain(&staged, &root)?;
+            let crates = std::mem::take(&mut staged.crates);
+            let crate_plan = match &index_root {
+                Some(index_root) => Some(plan_crates(
+                    staged.staging.path(),
+                    index_root,
+                    &crates_folder,
+                    crates,
+                )?),
+                None => None,
+            };
+            let new_crates = crate_plan.as_ref().map_or(0, |p| p.new_versions());
+            if toolchain_plan.new_items == 0 && new_crates == 0 {
+                return Err(AlreadyPublished.into());
+            }
+            if let (Some(plan), Some(index_root)) = (&crate_plan, &index_root) {
+                if plan.new_versions() > 0 {
+                    write_crates(plan, index_root, &crates_folder)?;
+                }
+            }
+            Ok((staged, toolchain_plan, crate_plan))
+        })
+        .await??
+    };
+
+    if let (Some(index), Some(plan)) = (index.as_ref(), crate_plan) {
+        if plan.new_versions() > 0 {
+            if let Err(err) = index
+                .add_and_commit(plan.meta_paths(), &plan.commit_message())
+                .await
+            {
+                let index_root = index.root().to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    rollback_crates(&plan, &index_root, &crates_folder)
+                })
+                .await?;
+                return Err(err.context("failed to commit the unpacked crates to the index"));
+            }
+            info!(
+                "Unpacked {} crate version(s) ({} already present)",
+                plan.new_versions(),
+                plan.skipped
+            );
+        } else {
+            info!(
+                "All {} packed crate version(s) already present",
+                plan.skipped
+            );
+        }
+    }
+    // The index is done; don't block publishes/yanks while (possibly
+    // many GB of) toolchain files are moved in. If that fails, the crates
+    // above stay merged; re-unpacking skips them and finishes the rest.
+    drop(publish_guard);
+
+    tokio::task::spawn_blocking(move || {
+        commit_toolchain(staged.staging.path(), &root, toolchain_plan)
+    })
+    .await??;
     Ok(())
 }
 
@@ -746,14 +950,7 @@ pub async fn unpack(packed_file: &Path, root_registry: &Path) -> Result<()> {
         root_registry.display()
     );
 
-    // `unpack_blocking` performs synchronous file I/O (opening the tar and
-    // extracting potentially many/large entries), which can take a while
-    // for large pack files. Running it directly on this async task would
-    // block the Tokio worker thread and starve every other request
-    // scheduled on it, so it's offloaded to the blocking thread pool.
-    let packed_file: PathBuf = packed_file.to_path_buf();
-    let root_registry: PathBuf = root_registry.to_path_buf();
-    tokio::task::spawn_blocking(move || unpack_blocking(&packed_file, &root_registry)).await??;
+    unpack_with_index(packed_file, root_registry, None).await?;
 
     info!("The unpacking finished");
     Ok(())
@@ -1528,5 +1725,603 @@ mod tests {
         );
         assert_eq!(manifest_url_to_rel("https://static.rust-lang.org/"), None);
         assert_eq!(manifest_url_to_rel("not a url"), None);
+    }
+
+    // ---- Issue #63: crates (and their index entries) in packs ----
+
+    mod crates_in_packs {
+        use super::*;
+        use crate::pack_crates::CrateConflict;
+        use crate::publish::{crate_file_name, crate_path, index_file_name, publish_crate};
+        use bytes::Bytes;
+        use git2::Repository;
+        use std::collections::BTreeMap;
+
+        /// An index line for `name`@`vers` whose `.crate` is `data`.
+        fn entry_line(name: &str, vers: &str, data: &[u8]) -> String {
+            entry_line_with(name, vers, data, serde_json::json!({}))
+        }
+
+        fn entry_line_with(
+            name: &str,
+            vers: &str,
+            data: &[u8],
+            extra: serde_json::Value,
+        ) -> String {
+            let mut entry = serde_json::json!({
+                "name": name,
+                "vers": vers,
+                "deps": [],
+                "cksum": hex(data),
+                "features": {},
+                "yanked": false,
+                "links": null,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                entry[k] = v.clone();
+            }
+            entry.to_string()
+        }
+
+        fn index_pack_path(name: &str) -> String {
+            format!(
+                "{CRATES_PACK_DIR}/index/{}",
+                crate_path(name).join(index_file_name(name)).display()
+            )
+        }
+
+        fn crate_pack_path(name: &str, vers: &str) -> String {
+            format!(
+                "{CRATES_PACK_DIR}/crates/{}",
+                crate_path(name).join(crate_file_name(name, vers)).display()
+            )
+        }
+
+        /// The `crates-pack/` files `pack` writes for `crates`
+        /// (`(name, vers, .crate contents)`).
+        fn crate_files(crates: &[(&str, &str, &str)]) -> Vec<(String, String)> {
+            let mut index: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut files = Vec::new();
+            for (name, vers, data) in crates {
+                index
+                    .entry(index_pack_path(name))
+                    .or_default()
+                    .push(entry_line(name, vers, data.as_bytes()));
+                files.push((crate_pack_path(name, vers), data.to_string()));
+            }
+            for (path, lines) in index {
+                files.push((path, lines.join("\n") + "\n"));
+            }
+            files
+        }
+
+        fn raw_pack(work: &Path, name: &str, files: &[(String, String)]) -> PathBuf {
+            let refs: Vec<(&str, String)> =
+                files.iter().map(|(k, c)| (k.as_str(), c.clone())).collect();
+            make_raw_pack(work, name, &refs)
+        }
+
+        fn crate_pack(work: &Path, name: &str, crates: &[(&str, &str, &str)]) -> PathBuf {
+            raw_pack(work, name, &crate_files(crates))
+        }
+
+        fn index_file(root: &Path, name: &str) -> PathBuf {
+            root.join("index")
+                .join(crate_path(name))
+                .join(index_file_name(name))
+        }
+
+        fn crate_file(root: &Path, name: &str, vers: &str) -> PathBuf {
+            root.join("crates")
+                .join(crate_path(name))
+                .join(crate_file_name(name, vers))
+        }
+
+        /// `(vers, cksum)` of every line of `name`'s index file, in order.
+        fn indexed(root: &Path, name: &str) -> Vec<(String, String)> {
+            fs::read_to_string(index_file(root, name))
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                    (
+                        v["vers"].as_str().unwrap().to_string(),
+                        v["cksum"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        }
+
+        /// Contents of `name`'s index file in the index' `HEAD` commit.
+        fn committed(root: &Path, name: &str) -> Option<String> {
+            let repo = Repository::open(root.join("index")).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = tree
+                .get_path(&crate_path(name).join(index_file_name(name)))
+                .ok()?;
+            let blob = repo.find_blob(entry.id()).unwrap();
+            Some(String::from_utf8(blob.content().to_vec()).unwrap())
+        }
+
+        fn index_is_clean(root: &Path) -> bool {
+            let repo = Repository::open(root.join("index")).unwrap();
+            let mut opts = git2::StatusOptions::new();
+            opts.include_untracked(true);
+            let clean = repo.statuses(Some(&mut opts)).unwrap().is_empty();
+            clean
+        }
+
+        /// Snapshot of the registry without `index/.git` (whose internals
+        /// libgit2 may touch on open).
+        fn tree_snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+            snapshot(root)
+                .into_iter()
+                .filter(|(rel, _)| !rel.starts_with("index/.git"))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn crates_unpack_into_a_fresh_registry() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            let pack = crate_pack(
+                work.path(),
+                "c",
+                &[
+                    ("serde", "1.0.0", "serde 1.0.0"),
+                    ("serde", "1.0.1", "serde 1.0.1"),
+                    ("Inflector", "0.11.4", "inflector"),
+                    ("a", "0.1.0", "one-letter"),
+                ],
+            );
+            unpack(&pack, root.path()).await.unwrap();
+
+            assert_eq!(
+                fs::read_to_string(crate_file(root.path(), "serde", "1.0.1")).unwrap(),
+                "serde 1.0.1"
+            );
+            assert_eq!(
+                indexed(root.path(), "serde"),
+                vec![
+                    ("1.0.0".into(), hex(b"serde 1.0.0")),
+                    ("1.0.1".into(), hex(b"serde 1.0.1"))
+                ]
+            );
+            // Lowercase layout, like publish (#48).
+            assert!(root.path().join("index/in/fl/inflector").is_file());
+            assert!(root
+                .path()
+                .join("crates/in/fl/inflector-0.11.4.crate")
+                .is_file());
+            assert!(root.path().join("index/1/a").is_file());
+            // Committed to git, nothing left over.
+            assert!(committed(root.path(), "serde").is_some());
+            assert!(committed(root.path(), "Inflector").is_some());
+            assert!(index_is_clean(root.path()));
+            assert!(!root.path().join(CRATES_PACK_DIR).exists());
+            assert!(staging_dirs(root.path()).is_empty());
+            // The CLI doesn't know the public URL; `serve` writes config.json.
+            assert!(!root.path().join("index/config.json").exists());
+        }
+
+        #[tokio::test]
+        async fn reunpacking_is_idempotent() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            let pack = crate_pack(work.path(), "c", &[("serde", "1.0.0", "serde")]);
+            unpack(&pack, root.path()).await.unwrap();
+            let before = tree_snapshot(root.path());
+            let head = Repository::open(root.path().join("index"))
+                .unwrap()
+                .head()
+                .unwrap()
+                .target();
+
+            let err = unpack(&pack, root.path()).await.unwrap_err();
+            assert!(err.downcast_ref::<AlreadyPublished>().is_some(), "{err:?}");
+            assert_eq!(tree_snapshot(root.path()), before);
+            let head_after = Repository::open(root.path().join("index"))
+                .unwrap()
+                .head()
+                .unwrap()
+                .target();
+            assert_eq!(head, head_after, "no new commit");
+            assert_eq!(indexed(root.path(), "serde").len(), 1);
+        }
+
+        #[tokio::test]
+        async fn existing_versions_are_skipped_and_new_ones_added() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            unpack(
+                &crate_pack(work.path(), "a", &[("serde", "1.0.0", "serde 1.0.0")]),
+                root.path(),
+            )
+            .await
+            .unwrap();
+            let first_index = fs::read_to_string(index_file(root.path(), "serde")).unwrap();
+
+            let pack = crate_pack(
+                work.path(),
+                "b",
+                &[
+                    ("serde", "1.0.0", "serde 1.0.0"),
+                    ("serde", "1.1.0", "serde 1.1.0"),
+                ],
+            );
+            unpack(&pack, root.path()).await.unwrap();
+            assert_eq!(
+                indexed(root.path(), "serde"),
+                vec![
+                    ("1.0.0".into(), hex(b"serde 1.0.0")),
+                    ("1.1.0".into(), hex(b"serde 1.1.0"))
+                ]
+            );
+            // The existing line is kept byte-for-byte.
+            let now = fs::read_to_string(index_file(root.path(), "serde")).unwrap();
+            assert!(now.starts_with(&first_index), "{now}");
+            assert_eq!(committed(root.path(), "serde").unwrap(), now);
+            assert!(index_is_clean(root.path()));
+        }
+
+        #[tokio::test]
+        async fn different_checksum_for_existing_version_is_rejected() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            unpack(
+                &crate_pack(work.path(), "a", &[("serde", "1.0.0", "original")]),
+                root.path(),
+            )
+            .await
+            .unwrap();
+            let before = tree_snapshot(root.path());
+
+            let pack = crate_pack(
+                work.path(),
+                "b",
+                &[("serde", "1.0.0", "DIFFERENT"), ("serde", "1.1.0", "new")],
+            );
+            let err = unpack(&pack, root.path()).await.unwrap_err();
+            let conflict = err
+                .downcast_ref::<CrateConflict>()
+                .expect("expected CrateConflict");
+            assert_eq!(conflict.0.len(), 1, "{conflict}");
+            assert!(conflict.0[0].contains("serde 1.0.0"), "{conflict}");
+            assert!(err.to_string().contains("immutable"), "{err}");
+            // Not even the new 1.1.0 was added.
+            assert_eq!(tree_snapshot(root.path()), before);
+        }
+
+        #[tokio::test]
+        async fn existing_different_crate_file_is_never_overwritten() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            let stray = crate_file(root.path(), "serde", "1.0.0");
+            fs::create_dir_all(stray.parent().unwrap()).unwrap();
+            fs::write(&stray, "stray").unwrap();
+            let pack = crate_pack(work.path(), "a", &[("serde", "1.0.0", "packed")]);
+            let err = unpack(&pack, root.path()).await.unwrap_err();
+            assert!(err.downcast_ref::<CrateConflict>().is_some(), "{err:?}");
+            assert_eq!(fs::read_to_string(&stray).unwrap(), "stray");
+            assert!(!index_file(root.path(), "serde").exists());
+        }
+
+        #[tokio::test]
+        async fn look_alike_crate_name_is_rejected() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            unpack(
+                &crate_pack(work.path(), "a", &[("foo-bar", "1.0.0", "x")]),
+                root.path(),
+            )
+            .await
+            .unwrap();
+            let before = tree_snapshot(root.path());
+            let err = unpack(
+                &crate_pack(work.path(), "b", &[("foo_bar", "1.0.0", "y")]),
+                root.path(),
+            )
+            .await
+            .unwrap_err();
+            let conflict = err
+                .downcast_ref::<CrateConflict>()
+                .expect("expected CrateConflict");
+            assert!(conflict.0[0].contains("foo-bar"), "{conflict}");
+            assert_eq!(tree_snapshot(root.path()), before);
+        }
+
+        /// A registry with a published crate and an unpacked toolchain;
+        /// `pack` must be rejected as corrupt without changing anything.
+        async fn assert_crate_pack_rejected(files: Vec<(String, String)>) -> CorruptPack {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            unpack(
+                &crate_pack(work.path(), "base", &[("base", "1.0.0", "base")]),
+                root.path(),
+            )
+            .await
+            .unwrap();
+            unpack(&x86_pack(work.path()), root.path()).await.unwrap();
+            let before = snapshot(root.path());
+
+            // Also carries a valid new toolchain platform and a valid new
+            // crate: neither may land.
+            let mut all = files;
+            for (rel, content) in [
+                (ARM, "arm cargo".to_string()),
+                (HISTORY, history_for(&[ARM])),
+            ] {
+                all.push((rel.to_string(), content.clone()));
+                if rel != HISTORY {
+                    all.push((
+                        format!("{rel}.sha256"),
+                        sha256_line(content.as_bytes(), "x"),
+                    ));
+                }
+            }
+            let pack = raw_pack(work.path(), "bad", &all);
+            let err = unpack(&pack, root.path()).await.unwrap_err();
+            let corrupt = err
+                .downcast::<CorruptPack>()
+                .expect("expected a CorruptPack error");
+            assert_eq!(snapshot(root.path()), before, "registry changed");
+            assert!(staging_dirs(root.path()).is_empty(), "staging left behind");
+            corrupt
+        }
+
+        #[tokio::test]
+        async fn flipped_byte_in_crate_rejects_the_pack() {
+            let mut files = crate_files(&[("good", "1.0.0", "good"), ("serde", "1.0.0", "serde")]);
+            let target = crate_pack_path("serde", "1.0.0");
+            files.iter_mut().find(|(k, _)| *k == target).unwrap().1 = "serdf".into();
+            let corrupt = assert_crate_pack_rejected(files).await;
+            assert_eq!(corrupt.0.len(), 1, "{corrupt}");
+            assert!(corrupt.0[0].starts_with(&target), "{corrupt}");
+            assert!(corrupt.0[0].contains("SHA-256 mismatch"), "{corrupt}");
+        }
+
+        #[tokio::test]
+        async fn missing_or_unlisted_crate_files_reject_the_pack() {
+            let mut files = crate_files(&[("serde", "1.0.0", "serde"), ("libc", "0.2.0", "libc")]);
+            let missing = crate_pack_path("serde", "1.0.0");
+            files.retain(|(k, _)| *k != missing);
+            let unlisted = crate_pack_path("libc", "0.3.0");
+            files.push((unlisted.clone(), "libc 0.3".into()));
+            let corrupt = assert_crate_pack_rejected(files).await;
+            let msg = corrupt.to_string();
+            assert!(msg.contains(&format!("{missing}: listed in")), "{msg}");
+            assert!(msg.contains(&format!("{unlisted}: no checksum")), "{msg}");
+            assert_eq!(corrupt.0.len(), 2, "{msg}");
+        }
+
+        #[tokio::test]
+        async fn malformed_index_files_reject_the_pack() {
+            let mut files = crate_files(&[("serde", "1.0.0", "serde")]);
+            // Wrong location for the crate name.
+            files.push((
+                format!("{CRATES_PACK_DIR}/index/xx/yy/libc"),
+                entry_line("libc", "0.2.0", b"libc"),
+            ));
+            // An entry for another crate inside serde's index file, a
+            // traversal attempt and a duplicate version.
+            let path = index_pack_path("serde");
+            let serde_index = files.iter_mut().find(|(k, _)| *k == path).unwrap();
+            serde_index.1.push_str(&entry_line("tokio", "1.0.0", b"t"));
+            serde_index.1.push('\n');
+            serde_index
+                .1
+                .push_str(&entry_line("serde", "../../../etc", b"t"));
+            serde_index.1.push('\n');
+            serde_index
+                .1
+                .push_str(&entry_line("serde", "1.0.0", b"serde"));
+            serde_index.1.push_str("\nnot json\n");
+            // Something that isn't index/ or crates/.
+            files.push((format!("{CRATES_PACK_DIR}/token.txt"), "x".into()));
+            let corrupt = assert_crate_pack_rejected(files).await;
+            let msg = corrupt.to_string();
+            assert!(
+                msg.contains("xx/yy/libc: not a valid crate index path"),
+                "{msg}"
+            );
+            assert!(msg.contains("\"tokio\""), "{msg}");
+            assert!(msg.contains("../../../etc"), "{msg}");
+            assert!(msg.contains("duplicate version 1.0.0"), "{msg}");
+            assert!(msg.contains("invalid index entry"), "{msg}");
+            assert!(msg.contains("token.txt: unexpected file"), "{msg}");
+            assert_eq!(corrupt.0.len(), 6, "{msg}");
+        }
+
+        #[tokio::test]
+        async fn toolchain_and_crates_in_one_pack() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            let mut files = crate_files(&[("serde", "1.0.0", "serde")]);
+            for (rel, content) in [(X86, "x86 cargo"), (SRC, "rust-src")] {
+                files.push((rel.into(), content.into()));
+                files.push((
+                    format!("{rel}.sha256"),
+                    sha256_line(content.as_bytes(), "f"),
+                ));
+            }
+            files.push((HISTORY.into(), history_for(&[X86, SRC])));
+            unpack(&raw_pack(work.path(), "both", &files), root.path())
+                .await
+                .unwrap();
+            assert_eq!(history_files(root.path()), {
+                let mut v = vec![SRC.to_string(), X86.to_string()];
+                v.sort();
+                v
+            });
+            assert_eq!(indexed(root.path(), "serde").len(), 1);
+            assert!(!root.path().join(CRATES_PACK_DIR).exists());
+
+            // Re-unpacking the same pack adds nothing at all.
+            let before = tree_snapshot(root.path());
+            let err = unpack(&raw_pack(work.path(), "both2", &files), root.path())
+                .await
+                .unwrap_err();
+            assert!(err.downcast_ref::<AlreadyPublished>().is_some(), "{err:?}");
+            assert_eq!(tree_snapshot(root.path()), before);
+        }
+
+        #[tokio::test]
+        async fn toolchain_only_pack_does_not_touch_the_index() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            unpack(&x86_pack(work.path()), root.path()).await.unwrap();
+            assert!(!root.path().join("index").exists());
+            assert!(!root.path().join("crates").exists());
+        }
+
+        #[tokio::test]
+        async fn index_entries_are_normalized_like_publish() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            let line = entry_line_with(
+                "nsfeat",
+                "1.0.0",
+                b"ns",
+                serde_json::json!({
+                    "features": {"std": [], "serde": ["dep:serde"]},
+                    "rust_version": "1.70",
+                    "pubtime": "2024-01-01T00:00:00Z",
+                }),
+            );
+            let files = vec![
+                (index_pack_path("nsfeat"), line),
+                (crate_pack_path("nsfeat", "1.0.0"), "ns".to_string()),
+            ];
+            unpack(&raw_pack(work.path(), "ns", &files), root.path())
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(index_file(root.path(), "nsfeat")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["v"], 2);
+            assert_eq!(v["features"], serde_json::json!({"std": []}));
+            assert_eq!(v["features2"], serde_json::json!({"serde": ["dep:serde"]}));
+            assert_eq!(v["rust_version"], "1.70");
+            assert!(v.get("pubtime").is_none());
+        }
+
+        fn publish_body(name: &str, vers: &str, data: &[u8]) -> Bytes {
+            let json = serde_json::json!({
+                "name": name, "vers": vers, "deps": [], "features": {},
+                "authors": [], "keywords": [], "categories": [], "badges": {},
+            })
+            .to_string();
+            let mut body = Vec::new();
+            body.extend_from_slice(&(json.len() as u32).to_ne_bytes());
+            body.extend_from_slice(json.as_bytes());
+            body.extend_from_slice(&(data.len() as u32).to_ne_bytes());
+            body.extend_from_slice(data);
+            Bytes::from(body)
+        }
+
+        /// Publishes and an unpack of the same crate run concurrently
+        /// against the server's index; every version must survive and be
+        /// committed (they share the index publish lock).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_publish_and_unpack_keep_every_version() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let index = Arc::new(
+                Index::new(root.path().join("index"), &addr.into())
+                    .await
+                    .unwrap(),
+            );
+            let crates_folder = root.path().join("crates");
+
+            let packed: Vec<(String, String)> = (0..5)
+                .map(|i| (format!("1.0.{i}"), format!("packed {i}")))
+                .collect();
+            let refs: Vec<(&str, &str, &str)> = packed
+                .iter()
+                .map(|(v, d)| ("racy", v.as_str(), d.as_str()))
+                .collect();
+            let pack = crate_pack(work.path(), "racy", &refs);
+
+            let mut tasks = Vec::new();
+            for i in 0..5 {
+                let index = index.clone();
+                let crates_folder = crates_folder.clone();
+                tasks.push(tokio::spawn(async move {
+                    publish_crate(
+                        publish_body("racy", &format!("2.0.{i}"), format!("pub {i}").as_bytes()),
+                        index,
+                        &crates_folder,
+                    )
+                    .await
+                }));
+            }
+            let unpack_task = {
+                let index = index.clone();
+                let root = root.path().to_path_buf();
+                tokio::spawn(async move { unpack_with_index(&pack, &root, Some(index)).await })
+            };
+            for task in tasks {
+                task.await.unwrap().unwrap();
+            }
+            unpack_task.await.unwrap().unwrap();
+
+            let mut versions: Vec<String> = indexed(root.path(), "racy")
+                .into_iter()
+                .map(|(v, _)| v)
+                .collect();
+            versions.sort();
+            let mut expected: Vec<String> = (0..5)
+                .flat_map(|i| [format!("1.0.{i}"), format!("2.0.{i}")])
+                .collect();
+            expected.sort();
+            assert_eq!(versions, expected);
+            assert_eq!(
+                committed(root.path(), "racy").unwrap(),
+                fs::read_to_string(index_file(root.path(), "racy")).unwrap()
+            );
+            assert!(index_is_clean(root.path()));
+            for v in &expected {
+                assert!(crate_file(root.path(), "racy", v).is_file(), "{v}");
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_commit_rolls_back_unpacked_crates() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            unpack(
+                &crate_pack(work.path(), "a", &[("serde", "1.0.0", "serde 1.0.0")]),
+                root.path(),
+            )
+            .await
+            .unwrap();
+            let before = tree_snapshot(root.path());
+
+            // A stale git index lock makes the commit fail.
+            let lock = root.path().join("index/.git/index.lock");
+            fs::write(&lock, "").unwrap();
+            let pack = crate_pack(
+                work.path(),
+                "b",
+                &[
+                    ("serde", "1.1.0", "serde 1.1.0"),
+                    ("fresh", "0.1.0", "fresh"),
+                ],
+            );
+            let err = unpack(&pack, root.path()).await.unwrap_err();
+            assert!(err.to_string().contains("commit"), "{err:#}");
+            fs::remove_file(&lock).unwrap();
+
+            assert_eq!(tree_snapshot(root.path()), before);
+            assert!(!root.path().join("index/fr").exists());
+            assert!(!root.path().join("crates/fr").exists());
+
+            // And it can be retried.
+            unpack(&pack, root.path()).await.unwrap();
+            assert_eq!(indexed(root.path(), "serde").len(), 2);
+            assert!(index_is_clean(root.path()));
+        }
     }
 }

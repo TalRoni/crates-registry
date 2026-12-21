@@ -61,6 +61,25 @@ pub struct PackArgs {
     /// Number of download retries before giving up.
     #[arg(long, default_value_t = 5)]
     pub(crate) retries: usize,
+    /// A `Cargo.lock` whose crates.io dependencies (`.crate` files and index
+    /// entries) are added to the pack. Can be given multiple times. Git and
+    /// path dependencies are skipped with a warning.
+    #[arg(long = "crates-lockfile", value_name = "CARGO_LOCK")]
+    pub(crate) crates_lockfiles: Vec<PathBuf>,
+    /// Extra crates.io crates to add to the pack, as NAME@VERSION separated by comma
+    /// (e.g. `serde@1.0.190,libc@0.2.150`).
+    #[arg(long, value_delimiter = ',', value_name = "NAME@VERSION")]
+    pub(crate) crates: Vec<String>,
+    /// Sparse index to read the packed crates' index entries from.
+    #[arg(long, default_value = "https://index.crates.io")]
+    pub(crate) crates_index: String,
+    /// Where to download `.crate` files from
+    /// (`<crates-download>/<name>/<name>-<version>.crate`).
+    #[arg(long, default_value = "https://static.crates.io/crates")]
+    pub(crate) crates_download: String,
+    /// Pack only crates (from `--crates-lockfile` / `--crates`), no Rust toolchains.
+    #[arg(long, conflicts_with_all = ["rust_versions", "platforms"])]
+    pub(crate) no_toolchains: bool,
 }
 
 #[derive(Args)]
@@ -227,6 +246,61 @@ mod tests {
             a.effective_public_url().as_str(),
             "https://crates.example.org"
         );
+    }
+
+    #[test]
+    fn cli_parses_crate_pack_flags() {
+        let cli = Cli::try_parse_from([
+            "crates-registry",
+            "pack",
+            "--pack-file",
+            "p.tar",
+            "--no-toolchains",
+            "--crates-lockfile",
+            "a/Cargo.lock",
+            "--crates-lockfile",
+            "b/Cargo.lock",
+            "--crates",
+            "serde@1.0.190,libc@0.2.150",
+        ])
+        .unwrap();
+        let Commands::Pack(a) = cli.command else {
+            panic!("expected pack")
+        };
+        assert!(a.no_toolchains);
+        assert_eq!(
+            a.crates_lockfiles,
+            [PathBuf::from("a/Cargo.lock"), PathBuf::from("b/Cargo.lock")]
+        );
+        assert_eq!(a.crates, ["serde@1.0.190", "libc@0.2.150"]);
+        assert_eq!(a.crates_index, "https://index.crates.io");
+        assert_eq!(a.crates_download, "https://static.crates.io/crates");
+
+        // Toolchain-only invocations are unchanged.
+        let cli = Cli::try_parse_from([
+            "crates-registry",
+            "pack",
+            "--pack-file",
+            "p.tar",
+            "--rust-versions",
+            "1.70.0",
+        ])
+        .unwrap();
+        let Commands::Pack(a) = cli.command else {
+            panic!("expected pack")
+        };
+        assert!(!a.no_toolchains && a.crates.is_empty() && a.crates_lockfiles.is_empty());
+
+        assert!(Cli::try_parse_from([
+            "crates-registry",
+            "pack",
+            "--pack-file",
+            "p.tar",
+            "--no-toolchains",
+            "--rust-versions",
+            "1.70.0",
+        ])
+        .is_err());
     }
 
     #[test]
