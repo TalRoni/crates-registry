@@ -594,6 +594,68 @@ async fn protected_routes_reject_missing_or_malformed_auth_header() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
+/// Build an in-memory pack tar with the given `(path, content)` entries.
+fn pack_tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, data) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, *data).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// `PUT /api/load-pack-file` with a pack whose file doesn't match its
+/// `.sha256` is rejected with 400 naming the file, and leaves the registry
+/// untouched; the intact pack is then accepted (issue #61).
+#[tokio::test]
+async fn load_pack_file_rejects_corrupt_pack() {
+    use sha2::{Digest, Sha256};
+
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/api/load-pack-file", addr);
+
+    let init = "rustup/archive/1.26.0/x86_64-unknown-linux-gnu/rustup-init";
+    let good: &[u8] = b"rustup-init bytes";
+    let sha = format!("{:x}  rustup-init\n", Sha256::digest(good));
+    let sha_path = format!("{init}.sha256");
+    let history = format!("[versions]\n\"2023-06-01\" = [\"{init}\"]\n");
+
+    let put = |body: Vec<u8>| {
+        client
+            .put(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/x-tar")
+            .body(body)
+            .send()
+    };
+
+    let corrupt = pack_tar(&[
+        (init, b"rustup-init bytez"),
+        (&sha_path, sha.as_bytes()),
+        ("mirror-1.70.0-history.toml", history.as_bytes()),
+    ]);
+    let response = put(corrupt).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("checksum verification"), "{body}");
+    assert!(body.contains(init), "{body}");
+    assert!(!reg_root.path().join("rustup").exists());
+    assert!(!reg_root.path().join("mirror-1.70.0-history.toml").exists());
+
+    let intact = pack_tar(&[
+        (init, good),
+        (&sha_path, sha.as_bytes()),
+        ("mirror-1.70.0-history.toml", history.as_bytes()),
+    ]);
+    let response = put(intact).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(reg_root.path().join(init)).unwrap(), good);
+}
+
 /// Read the `yanked` flag of `name`@`vers` from the registry's index.
 fn index_yanked(reg_root: &Path, index_rel: &str, vers: &str) -> bool {
     let contents = std::fs::read_to_string(reg_root.join("index").join(index_rel)).unwrap();
