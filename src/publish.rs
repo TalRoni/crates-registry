@@ -279,11 +279,213 @@ fn parse_u32(bytes: &mut Bytes) -> Result<u32> {
     ensure!(bytes.len() >= size_of::<u32>(), "not enough data for u32");
 
     let value = bytes.split_to(size_of::<u32>());
-    // TODO: For some reason the value is not in network byte order (big
-    //       endian). It's not clear whether it's unconditionally in
-    //       little endian or always in host byte order, though.
-    let value = u32::from_ne_bytes(value.deref().try_into().unwrap());
+    // The cargo publish wire format encodes both lengths as 32-bit
+    // *little-endian* integers, independent of the host's byte order
+    // (see issue #65).
+    let value = u32::from_le_bytes(value.deref().try_into().unwrap());
     Ok(value)
+}
+
+/// Upper bound on the total number of bytes we are willing to
+/// decompress when validating an uploaded `.crate`. This matches the
+/// unpack limit cargo and crates.io apply (512 MiB) and protects
+/// against decompression bombs: the 20 MiB request body cap alone does
+/// not bound the decompressed size (see issue #65).
+const MAX_CRATE_UNPACKED_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Upper bound on the size of a crate's `Cargo.toml`, which (unlike the
+/// rest of the archive) is read into memory to be parsed.
+const MAX_CRATE_MANIFEST_SIZE: u64 = 10 * 1024 * 1024;
+
+/// A `Read` adapter failing once more than `remaining` bytes have been
+/// read through it.
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Allow reading one byte past the limit so that "exactly at the
+        // limit" and "over the limit" can be told apart.
+        let max = buf.len().min(self.remaining.saturating_add(1) as usize);
+        let n = self.inner.read(&mut buf[..max])?;
+        if n as u64 > self.remaining {
+            return Err(std::io::Error::new(
+                ErrorKind::Other,
+                "crate exceeds the maximum unpacked size",
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Check that `data` is a well-formed `.crate` for `name`@`vers`: a
+/// gzip-compressed tar archive with all entries below `<name>-<vers>/`,
+/// containing `<name>-<vers>/Cargo.toml` whose package name and version
+/// match the publish metadata (see issue #65). At most
+/// `max_unpacked_size` bytes are decompressed.
+///
+/// Cargo performs the same checks when it unpacks a downloaded crate, so
+/// accepting such an upload would only defer the failure to every
+/// consumer -- and, since versions cannot be republished (issue #35),
+/// poison the index permanently.
+fn validate_crate_tarball_with_limit(
+    data: &[u8],
+    name: &str,
+    vers: &str,
+    max_unpacked_size: u64,
+) -> Result<()> {
+    use std::io::Read as _;
+    use std::path::Component;
+
+    let prefix = PathBuf::from(format!("{}-{}", name, vers));
+    let manifest_path = prefix.join("Cargo.toml");
+    let decoder = flate2::bufread::GzDecoder::new(data);
+    let mut archive = tar::Archive::new(LimitedReader {
+        inner: decoder,
+        remaining: max_unpacked_size,
+    });
+
+    let invalid = "crate file is not a valid gzip-compressed tar archive";
+    let mut manifest = None;
+    // The sum of the (logical) sizes of all entries. Checked in addition
+    // to the decompressed byte count, which alone does not cover data
+    // `tar` synthesizes itself (e.g. holes of sparse entries).
+    let mut total_size = 0u64;
+    for entry in archive.entries().context(invalid)? {
+        let mut entry = entry.context(invalid)?;
+        let entry_type = entry.header().entry_type();
+        // pax global headers carry no file; tools like `git archive` emit
+        // them, and they have no meaningful path. (GNU long names and
+        // local pax headers are consumed by `tar` itself.)
+        if entry_type == tar::EntryType::XGlobalHeader {
+            continue;
+        }
+        let path = entry
+            .path()
+            .context("crate file contains an entry with an invalid path")?
+            .into_owned();
+        ensure!(
+            path.starts_with(&prefix)
+                && path.components().all(|c| matches!(c, Component::Normal(_))),
+            "crate file contains `{}`, which is not below `{}/`",
+            path.display(),
+            prefix.display()
+        );
+        // `cargo package` only ever emits regular files (and possibly
+        // directories). Anything else -- links, sparse or contiguous
+        // files, devices, unknown types -- is rejected: links and
+        // unknown types could shadow the validated `Cargo.toml` when
+        // cargo unpacks the crate, and sparse holes bypass the size
+        // limit below.
+        ensure!(
+            matches!(
+                entry_type,
+                tar::EntryType::Regular | tar::EntryType::Directory
+            ),
+            "crate file contains `{}`, which is not a regular file or directory",
+            path.display()
+        );
+        total_size = total_size.saturating_add(entry.size());
+        ensure!(
+            total_size <= max_unpacked_size,
+            "crate exceeds the maximum unpacked size"
+        );
+
+        if path == manifest_path {
+            ensure!(
+                entry_type == tar::EntryType::Regular,
+                "`{}` in crate file is not a regular file",
+                manifest_path.display()
+            );
+            ensure!(
+                manifest.is_none(),
+                "crate file contains `{}` more than once",
+                manifest_path.display()
+            );
+            ensure!(
+                entry.size() <= MAX_CRATE_MANIFEST_SIZE,
+                "`{}` in crate file is too large",
+                manifest_path.display()
+            );
+            let mut contents = String::new();
+            entry.read_to_string(&mut contents).with_context(|| {
+                format!(
+                    "failed to read `{}` from crate file",
+                    manifest_path.display()
+                )
+            })?;
+            manifest = Some(contents);
+        } else {
+            // On case-insensitive file systems, e.g. `cargo.toml` would
+            // replace the validated `Cargo.toml` on unpack.
+            ensure!(
+                !path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&manifest_path.to_string_lossy()),
+                "crate file contains `{}`, which conflicts with `{}`",
+                path.display(),
+                manifest_path.display()
+            );
+            // Read (and discard) every entry so that corruption anywhere
+            // in the compressed stream is detected and the size limit
+            // applies to the whole archive.
+            std::io::copy(&mut entry, &mut std::io::sink()).context(invalid)?;
+        }
+    }
+    // Drain the rest of the gzip stream so its trailer (CRC32 and size)
+    // is verified, too, and refuse trailing garbage after it.
+    let mut reader = archive.into_inner();
+    std::io::copy(&mut reader, &mut std::io::sink()).context(invalid)?;
+    ensure!(
+        reader.inner.into_inner().is_empty(),
+        "crate file contains trailing data after the gzip stream"
+    );
+
+    let manifest = manifest
+        .with_context(|| format!("crate file does not contain `{}`", manifest_path.display()))?;
+    let manifest = toml::from_str::<toml::Table>(&manifest).with_context(|| {
+        format!(
+            "failed to parse `{}` in crate file",
+            manifest_path.display()
+        )
+    })?;
+    let package = manifest
+        .get("package")
+        .or_else(|| manifest.get("project"))
+        .and_then(toml::Value::as_table)
+        .with_context(|| {
+            format!(
+                "`{}` in crate file has no [package] section",
+                manifest_path.display()
+            )
+        })?;
+    let field = |key: &str| package.get(key).and_then(toml::Value::as_str);
+
+    let manifest_name = field("name");
+    ensure!(
+        manifest_name == Some(name),
+        "crate name in `{}` ({}) does not match the published name `{}`",
+        manifest_path.display(),
+        manifest_name.map_or_else(|| "missing".to_string(), |n| format!("`{}`", n)),
+        name
+    );
+    let manifest_vers = field("version");
+    ensure!(
+        manifest_vers == Some(vers),
+        "crate version in `{}` ({}) does not match the published version `{}`",
+        manifest_path.display(),
+        manifest_vers.map_or_else(|| "missing".to_string(), |v| format!("`{}`", v)),
+        vers
+    );
+    Ok(())
+}
+
+/// [`validate_crate_tarball_with_limit`] with the default size limit.
+fn validate_crate_tarball(data: &[u8], name: &str, vers: &str) -> Result<()> {
+    validate_crate_tarball_with_limit(data, name, vers, MAX_CRATE_UNPACKED_SIZE)
 }
 
 /// Extract and parse the JSON metadata of a publish request from a `Bytes` object.
@@ -473,8 +675,20 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
         .try_into()
         .unwrap();
 
-    // TODO: We may want to sanitize `metadata.vers` somewhat.
     let data = read_crate(&mut body, crate_length).context("failed to read crate data")?;
+
+    // Reject corrupt or mismatched crates before anything is written
+    // (issue #65). Decompressing is CPU-bound, so keep it off the async
+    // worker threads.
+    {
+        let data = data.clone();
+        let (name, vers) = (crate_name.clone(), crate_vers.clone());
+        tokio::task::spawn_blocking(move || validate_crate_tarball(&data, &name, &vers))
+            .await
+            .context("crate validation task failed")?
+            .context("invalid crate file")?;
+    }
+
     let entry = Entry::from((metadata, data.deref()));
 
     if !body.is_empty() {
@@ -910,8 +1124,83 @@ async fn store_crate(
     Ok(())
 }
 
+/// Helpers for building publish request bodies in tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::Write as _;
+
+    use bytes::Bytes;
+
+    /// Build a minimal valid `.crate` (gzip'd tar) for `name`@`vers`
+    /// whose `src/lib.rs` contains `payload`, so that different payloads
+    /// yield different crate files/checksums. The output is
+    /// deterministic.
+    pub(crate) fn crate_tarball(name: &str, vers: &str, payload: &[u8]) -> Vec<u8> {
+        let manifest = format!(
+            "[package]\nname = \"{}\"\nversion = \"{}\"\nedition = \"2021\"\n",
+            name, vers
+        );
+        tarball(&[
+            (format!("{}-{}/Cargo.toml", name, vers), manifest.as_bytes()),
+            (format!("{}-{}/src/lib.rs", name, vers), payload),
+        ])
+    }
+
+    /// Build a gzip'd tar containing the given `(path, contents)` files.
+    pub(crate) fn tarball(files: &[(String, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, contents) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(0);
+            header.set_entry_type(tar::EntryType::Regular);
+            builder.append_data(&mut header, path, *contents).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar).unwrap();
+        gz.finish().unwrap()
+    }
+
+    /// Assemble a publish request body from the JSON `metadata` and the
+    /// raw crate `data`, using the cargo wire format (little-endian
+    /// lengths).
+    pub(crate) fn raw_publish_body(metadata: &serde_json::Value, data: &[u8]) -> Bytes {
+        let json = metadata.to_string();
+        let mut body = Vec::new();
+        body.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        body.extend_from_slice(json.as_bytes());
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+        Bytes::from(body)
+    }
+
+    /// Default publish metadata for `name`@`vers`.
+    pub(crate) fn metadata(name: &str, vers: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "vers": vers,
+            "deps": [],
+            "features": {},
+            "authors": [],
+            "keywords": [],
+            "categories": [],
+            "badges": {},
+        })
+    }
+
+    /// A publish request body for a valid crate `name`@`vers` built by
+    /// [`crate_tarball`] from `payload`.
+    pub(crate) fn publish_body(name: &str, vers: &str, payload: &[u8]) -> Bytes {
+        raw_publish_body(&metadata(name, vers), &crate_tarball(name, vers, payload))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::crate_tarball;
+    use super::test_support::raw_publish_body;
     use super::*;
 
     use std::path::Path;
@@ -940,6 +1229,18 @@ mod tests {
         assert_eq!(length, 910);
         // We should have left over one byte.
         assert_eq!(body.len(), 1);
+    }
+
+    /// The cargo wire format uses little-endian lengths regardless of
+    /// the host byte order (issue #65).
+    #[test]
+    fn parse_u32_is_little_endian() {
+        let mut body = Bytes::from([1u8, 0, 0, 0].as_ref());
+        assert_eq!(parse_u32(&mut body).unwrap(), 1);
+        let mut body = Bytes::from([0u8, 0, 0, 1].as_ref());
+        assert_eq!(parse_u32(&mut body).unwrap(), 1 << 24);
+        let mut body = Bytes::from(0x1234_5678u32.to_le_bytes().to_vec());
+        assert_eq!(parse_u32(&mut body).unwrap(), 0x1234_5678);
     }
 
     #[test]
@@ -1126,34 +1427,24 @@ mod tests {
     use tempfile::TempDir;
 
     /// Build a `/api/v1/crates/new` request body for `name`@`vers` with
-    /// the given crate `data`.
-    fn publish_body(name: &str, vers: &str, data: &[u8]) -> Bytes {
-        publish_body_with(name, vers, data, serde_json::json!({}))
+    /// a valid crate built from `payload` (see [`crate_tarball`]).
+    fn publish_body(name: &str, vers: &str, payload: &[u8]) -> Bytes {
+        publish_body_with(name, vers, payload, serde_json::json!({}))
     }
 
     /// Like `publish_body`, but with the fields of the JSON object
     /// `extra` merged into (and overriding) the default metadata.
-    fn publish_body_with(name: &str, vers: &str, data: &[u8], extra: serde_json::Value) -> Bytes {
-        let mut metadata = serde_json::json!({
-            "name": name,
-            "vers": vers,
-            "deps": [],
-            "features": {},
-            "authors": [],
-            "keywords": [],
-            "categories": [],
-            "badges": {},
-        });
+    fn publish_body_with(
+        name: &str,
+        vers: &str,
+        payload: &[u8],
+        extra: serde_json::Value,
+    ) -> Bytes {
+        let mut metadata = test_support::metadata(name, vers);
         for (key, value) in extra.as_object().unwrap() {
             metadata[key] = value.clone();
         }
-        let json = metadata.to_string();
-        let mut body = Vec::new();
-        body.extend_from_slice(&(json.len() as u32).to_ne_bytes());
-        body.extend_from_slice(json.as_bytes());
-        body.extend_from_slice(&(data.len() as u32).to_ne_bytes());
-        body.extend_from_slice(data);
-        Bytes::from(body)
+        raw_publish_body(&metadata, &crate_tarball(name, vers, payload))
     }
 
     struct Registry {
@@ -1452,7 +1743,10 @@ mod tests {
         for i in 0..N {
             let vers = format!("1.0.{}", i);
             let data = std::fs::read(registry.crate_file("racy", &vers)).unwrap();
-            assert_eq!(data, format!("crate data {}", i).as_bytes());
+            assert_eq!(
+                data,
+                crate_tarball("racy", &vers, format!("crate data {}", i).as_bytes())
+            );
         }
 
         // The committed index file must match the working copy.
@@ -1545,7 +1839,14 @@ mod tests {
 
         assert_eq!(registry.versions("dup"), vec!["1.0.0".to_string()]);
         let data = std::fs::read(registry.crate_file("dup", "1.0.0")).unwrap();
-        assert_eq!(data, format!("crate data {}", winners[0]).as_bytes());
+        assert_eq!(
+            data,
+            crate_tarball(
+                "dup",
+                "1.0.0",
+                format!("crate data {}", winners[0]).as_bytes()
+            )
+        );
     }
 
     #[tokio::test]
@@ -1649,7 +1950,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(registry.crate_file("commitfail", "2.0.0")).unwrap(),
-            b"v2"
+            crate_tarball("commitfail", "2.0.0", b"v2")
         );
     }
 
@@ -1674,7 +1975,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(registry.crates.join("my/cr/mycrate-1.0.0.crate")).unwrap(),
-            b"v1"
+            crate_tarball("MyCrate", "1.0.0", b"v1")
         );
         assert!(!registry.crates.join("My").exists());
 
@@ -1916,7 +2217,7 @@ mod tests {
         assert!(!registry.crate_file("mycrate", "9.9.9").exists());
         assert_eq!(
             std::fs::read(registry.crate_file("mycrate", "1.0.0")).unwrap(),
-            b"lower"
+            crate_tarball("mycrate", "1.0.0", b"lower")
         );
 
         // A later publish of `mycrate` at the legacy-only version must
@@ -1925,7 +2226,7 @@ mod tests {
         assert_eq!(std::fs::read(&legacy_blob).unwrap(), b"ONLY-COPY");
         assert_eq!(
             std::fs::read(registry.crate_file("mycrate", "9.9.9")).unwrap(),
-            b"new"
+            crate_tarball("mycrate", "9.9.9", b"new")
         );
         assert_eq!(
             read_to_string(root.join("My/Cr/MyCrate")).unwrap(),
@@ -1965,6 +2266,383 @@ mod tests {
             registry.committed(Path::new("My/Cr/MyCrate")),
             Some(legacy_index)
         );
+    }
+
+    // Regression tests for issue #65: the uploaded `.crate` must be a
+    // valid gzip'd tar containing `<name>-<vers>/Cargo.toml` matching the
+    // publish metadata, or the publish is rejected without writing
+    // anything.
+
+    /// Publish `data` as the crate file of `name`@`vers` (with otherwise
+    /// default metadata), expect it to be rejected, and check that
+    /// nothing was written to the index or the crates folder. Returns
+    /// the full error chain.
+    async fn assert_publish_rejected(name: &str, vers: &str, data: &[u8]) -> String {
+        let registry = Registry::new().await;
+        let head_before = registry.head();
+        let body = raw_publish_body(&test_support::metadata(name, vers), data);
+        let err = publish_crate(body, registry.index.clone(), &registry.crates)
+            .await
+            .unwrap_err();
+        let chain = format!("{:#}", err);
+        assert!(chain.starts_with("invalid crate file: "), "{}", chain);
+
+        assert_eq!(registry.head(), head_before);
+        assert!(!registry.index_file(name).exists());
+        assert!(
+            !registry.crates.exists() || Registry::files_in(&registry.crates).is_empty(),
+            "crates folder must stay empty"
+        );
+        assert_eq!(
+            Registry::files_in(registry.index.root()),
+            vec![".git".to_string(), "config.json".to_string()]
+        );
+        chain
+    }
+
+    #[tokio::test]
+    async fn valid_crate_is_accepted() {
+        let registry = Registry::new().await;
+        registry
+            .publish("good", "1.2.3-beta.1+b5", b"ok")
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.versions("good"),
+            vec!["1.2.3-beta.1+b5".to_string()]
+        );
+        let stored = std::fs::read(registry.crate_file("good", "1.2.3-beta.1+b5")).unwrap();
+        assert_eq!(stored, crate_tarball("good", "1.2.3-beta.1+b5", b"ok"));
+        let entries = read_entries(&registry.index_file("good")).unwrap();
+        assert_eq!(
+            entries.iter().next().unwrap().cksum,
+            format!("{:x}", Sha256::digest(stored.as_slice()))
+        );
+    }
+
+    #[tokio::test]
+    async fn non_gzip_crate_is_rejected() {
+        let chain = assert_publish_rejected("corrupt", "1.0.0", b"this is not a crate").await;
+        assert!(
+            chain.contains("not a valid gzip-compressed tar archive"),
+            "{}",
+            chain
+        );
+        // An empty crate file, too.
+        assert_publish_rejected("corrupt", "1.0.0", b"").await;
+    }
+
+    #[tokio::test]
+    async fn gzip_of_non_tar_is_rejected() {
+        use std::io::Write as _;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&[0xab; 4096]).unwrap();
+        let chain = assert_publish_rejected("notar", "1.0.0", &gz.finish().unwrap()).await;
+        assert!(
+            chain.contains("not a valid gzip-compressed tar archive"),
+            "{}",
+            chain
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_or_bit_flipped_crate_is_rejected() {
+        let good = crate_tarball("trunc", "1.0.0", &[b'x'; 10_000]);
+        let chain = assert_publish_rejected("trunc", "1.0.0", &good[..good.len() / 2]).await;
+        assert!(
+            chain.contains("not a valid gzip-compressed tar archive"),
+            "{}",
+            chain
+        );
+
+        // Corrupt the gzip trailer's CRC32: the data inflates fine, but
+        // the checksum must still be verified.
+        let mut bad_crc = good.clone();
+        let n = bad_crc.len();
+        bad_crc[n - 8] ^= 0xff;
+        assert_publish_rejected("trunc", "1.0.0", &bad_crc).await;
+    }
+
+    #[tokio::test]
+    async fn crate_without_manifest_is_rejected() {
+        let data = test_support::tarball(&[("nomani-1.0.0/src/lib.rs".to_string(), b"")]);
+        let chain = assert_publish_rejected("nomani", "1.0.0", &data).await;
+        assert!(
+            chain.contains("does not contain `nomani-1.0.0/Cargo.toml`"),
+            "{}",
+            chain
+        );
+
+        // A manifest in the wrong directory doesn't count either (and
+        // the entry outside the expected prefix is rejected).
+        let data = crate_tarball("other", "1.0.0", b"");
+        let chain = assert_publish_rejected("nomani", "1.0.0", &data).await;
+        assert!(chain.contains("is not below `nomani-1.0.0/`"), "{}", chain);
+    }
+
+    #[tokio::test]
+    async fn crate_entries_outside_prefix_are_rejected() {
+        let manifest = b"[package]\nname = \"esc\"\nversion = \"1.0.0\"\n";
+        for path in [
+            "esc-1.0.0-evil/x",
+            "README.md",
+            "esc-1.0.0/../x",
+            "/esc-1.0.0/x",
+        ] {
+            let data = custom_tarball(&[
+                (
+                    "esc-1.0.0/Cargo.toml",
+                    tar::EntryType::Regular,
+                    manifest.as_ref(),
+                    manifest.len() as u64,
+                ),
+                (path, tar::EntryType::Regular, b"x", 1),
+            ]);
+            let chain = assert_publish_rejected("esc", "1.0.0", &data).await;
+            assert!(chain.contains("is not below `esc-1.0.0/`"), "{}", chain);
+        }
+    }
+
+    /// Like `test_support::tarball`, but with full control over the
+    /// entries' headers: `(path, entry type, contents, logical size)`.
+    /// Paths are written into the header verbatim (allowing `..`).
+    fn custom_tarball(entries: &[(&str, tar::EntryType, &[u8], u64)]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, entry_type, contents, size) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.as_gnu_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_size(*size);
+            header.set_mode(0o644);
+            header.set_entry_type(*entry_type);
+            header.set_cksum();
+            builder.append(&header, *contents).unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&builder.into_inner().unwrap()).unwrap();
+        gz.finish().unwrap()
+    }
+
+    const SHADOW_MANIFEST: &[u8] = b"[package]\nname = \"shadow\"\nversion = \"1.0.0\"\n";
+
+    #[tokio::test]
+    async fn non_regular_entries_are_rejected() {
+        use tar::EntryType;
+        let manifest = (
+            "shadow-1.0.0/Cargo.toml",
+            EntryType::Regular,
+            SHADOW_MANIFEST,
+            SHADOW_MANIFEST.len() as u64,
+        );
+        for entry_type in [
+            EntryType::Symlink,
+            EntryType::Link,
+            EntryType::Continuous,
+            EntryType::Fifo,
+            EntryType::Char,
+            EntryType::Block,
+            EntryType::new(b'Z'),
+        ] {
+            // Both as an extra file and as a second `Cargo.toml` that
+            // cargo would extract over the validated one.
+            for path in ["shadow-1.0.0/src/lib.rs", "shadow-1.0.0/Cargo.toml"] {
+                let data = custom_tarball(&[manifest, (path, entry_type, b"", 0)]);
+                let chain = assert_publish_rejected("shadow", "1.0.0", &data).await;
+                assert!(
+                    chain.contains("is not a regular file"),
+                    "{:?} {}: {}",
+                    entry_type,
+                    path,
+                    chain
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_entry_cannot_bypass_size_limit() {
+        // A GNU sparse entry whose single data block sits at a 4 GiB
+        // offset: `tar` would synthesize the hole's zeros itself, without
+        // them ever passing through the decompressor.
+        let mut header = tar::Header::new_gnu();
+        header.set_path("shadow-1.0.0/src/lib.rs").unwrap();
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_mode(0o644);
+        header.set_size(512);
+        {
+            let gnu = header.as_gnu_mut().unwrap();
+            let offset = 1u64 << 32;
+            gnu.sparse[0].offset = format!("{:011o}\0", offset).as_bytes().try_into().unwrap();
+            gnu.sparse[0].numbytes = *b"00000001000\0";
+            gnu.realsize = format!("{:011o}\0", offset + 512)
+                .as_bytes()
+                .try_into()
+                .unwrap();
+        }
+        header.set_cksum();
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut manifest_header = tar::Header::new_gnu();
+        manifest_header.set_size(SHADOW_MANIFEST.len() as u64);
+        manifest_header.set_mode(0o644);
+        builder
+            .append_data(
+                &mut manifest_header,
+                "shadow-1.0.0/Cargo.toml",
+                SHADOW_MANIFEST,
+            )
+            .unwrap();
+        builder.append(&header, &[0u8; 512][..]).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &builder.into_inner().unwrap()).unwrap();
+        let data = gz.finish().unwrap();
+
+        let err = validate_crate_tarball(&data, "shadow", "1.0.0").unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("not a regular file"),
+            "{:#}",
+            err
+        );
+    }
+
+    #[test]
+    fn declared_sizes_count_against_the_limit() {
+        // Regular entries' declared sizes are checked before reading.
+        let data = custom_tarball(&[
+            ("lim-1.0.0/Cargo.toml", tar::EntryType::Regular, b"", 0),
+            ("lim-1.0.0/a", tar::EntryType::Regular, &[0u8; 600], 600),
+            ("lim-1.0.0/b", tar::EntryType::Regular, &[0u8; 600], 600),
+        ]);
+        let err = validate_crate_tarball_with_limit(&data, "lim", "1.0.0", 1000).unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("exceeds the maximum unpacked size"),
+            "{:#}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_or_case_conflicting_manifest_is_rejected() {
+        let other = b"[package]\nname = \"other\"\nversion = \"9.9.9\"\n";
+        let data = test_support::tarball(&[
+            ("shadow-1.0.0/Cargo.toml".to_string(), SHADOW_MANIFEST),
+            ("shadow-1.0.0/Cargo.toml".to_string(), other),
+        ]);
+        let chain = assert_publish_rejected("shadow", "1.0.0", &data).await;
+        assert!(chain.contains("more than once"), "{}", chain);
+
+        let data = test_support::tarball(&[
+            ("shadow-1.0.0/Cargo.toml".to_string(), SHADOW_MANIFEST),
+            ("shadow-1.0.0/cargo.TOML".to_string(), other),
+        ]);
+        let chain = assert_publish_rejected("shadow", "1.0.0", &data).await;
+        assert!(
+            chain.contains("conflicts with `shadow-1.0.0/Cargo.toml`"),
+            "{}",
+            chain
+        );
+    }
+
+    #[tokio::test]
+    async fn trailing_data_after_gzip_stream_is_rejected() {
+        let mut data = crate_tarball("trail", "1.0.0", b"x");
+        data.extend_from_slice(b"junk");
+        let chain = assert_publish_rejected("trail", "1.0.0", &data).await;
+        assert!(chain.contains("trailing data"), "{}", chain);
+    }
+
+    #[test]
+    fn directory_entries_are_accepted() {
+        let data = custom_tarball(&[
+            ("dirs-1.0.0/", tar::EntryType::Directory, b"", 0),
+            (
+                "dirs-1.0.0/Cargo.toml",
+                tar::EntryType::Regular,
+                b"[package]\nname = \"dirs\"\nversion = \"1.0.0\"\n",
+                42,
+            ),
+        ]);
+        validate_crate_tarball(&data, "dirs", "1.0.0").unwrap();
+    }
+
+    #[tokio::test]
+    async fn crate_with_mismatched_name_is_rejected() {
+        // The tarball's directory matches, but the manifest names a
+        // different package.
+        let manifest = b"[package]\nname = \"evil\"\nversion = \"1.0.0\"\n";
+        let data = test_support::tarball(&[("victim-1.0.0/Cargo.toml".to_string(), manifest)]);
+        let chain = assert_publish_rejected("victim", "1.0.0", &data).await;
+        assert!(
+            chain.contains("crate name in `victim-1.0.0/Cargo.toml` (`evil`) does not match the published name `victim`"),
+            "{}",
+            chain
+        );
+
+        // Names are compared exactly (cargo does not normalize them).
+        let data = crate_tarball("Victim", "1.0.0", b"");
+        let chain = assert_publish_rejected("victim", "1.0.0", &data).await;
+        assert!(chain.contains("is not below `victim-1.0.0/`"), "{}", chain);
+        let manifest = b"[package]\nname = \"Victim\"\nversion = \"1.0.0\"\n";
+        let data = test_support::tarball(&[("victim-1.0.0/Cargo.toml".to_string(), manifest)]);
+        assert_publish_rejected("victim", "1.0.0", &data).await;
+    }
+
+    #[tokio::test]
+    async fn crate_with_mismatched_version_is_rejected() {
+        let manifest = b"[package]\nname = \"vm\"\nversion = \"2.0.0\"\n";
+        let data = test_support::tarball(&[("vm-1.0.0/Cargo.toml".to_string(), manifest)]);
+        let chain = assert_publish_rejected("vm", "1.0.0", &data).await;
+        assert!(
+            chain.contains("crate version in `vm-1.0.0/Cargo.toml` (`2.0.0`) does not match the published version `1.0.0`"),
+            "{}",
+            chain
+        );
+
+        // A missing version or package section, or an unparsable manifest.
+        for manifest in [
+            "[package]\nname = \"vm\"\n",
+            "[dependencies]\n",
+            "this is = not [toml",
+        ] {
+            let data =
+                test_support::tarball(&[("vm-1.0.0/Cargo.toml".to_string(), manifest.as_bytes())]);
+            assert_publish_rejected("vm", "1.0.0", &data).await;
+        }
+    }
+
+    #[test]
+    fn decompression_is_size_bounded() {
+        // A highly compressible payload: ~4 MiB of zeros compresses to a
+        // few KiB.
+        let bomb = crate_tarball("bomb", "1.0.0", &vec![0u8; 4 * 1024 * 1024]);
+        assert!(bomb.len() < 64 * 1024);
+        let err =
+            validate_crate_tarball_with_limit(&bomb, "bomb", "1.0.0", 1024 * 1024).unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("exceeds the maximum unpacked size"),
+            "{:#}",
+            err
+        );
+        // Within the limit it's fine, and the default limit is applied by
+        // `validate_crate_tarball`.
+        validate_crate_tarball_with_limit(&bomb, "bomb", "1.0.0", 8 * 1024 * 1024).unwrap();
+        validate_crate_tarball(&bomb, "bomb", "1.0.0").unwrap();
+        assert_eq!(MAX_CRATE_UNPACKED_SIZE, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn oversized_manifest_is_rejected() {
+        let mut manifest = b"[package]\nname = \"big\"\nversion = \"1.0.0\"\n".to_vec();
+        manifest.resize(MAX_CRATE_MANIFEST_SIZE as usize + 1, b'\n');
+        let data = test_support::tarball(&[("big-1.0.0/Cargo.toml".to_string(), &manifest)]);
+        let err = validate_crate_tarball(&data, "big", "1.0.0").unwrap_err();
+        assert!(err.to_string().contains("is too large"), "{:#}", err);
+    }
+
+    #[test]
+    fn legacy_project_section_is_accepted() {
+        let manifest = b"[project]\nname = \"old\"\nversion = \"0.1.0\"\n";
+        let data = test_support::tarball(&[("old-0.1.0/Cargo.toml".to_string(), manifest)]);
+        validate_crate_tarball(&data, "old", "0.1.0").unwrap();
     }
 
     #[test]
