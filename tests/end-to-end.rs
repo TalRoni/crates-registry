@@ -594,6 +594,45 @@ async fn protected_routes_reject_missing_or_malformed_auth_header() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
+/// A publish whose `.crate` is not a valid crate is rejected with a
+/// cargo-format 400 (issue #65), and nothing is indexed.
+#[tokio::test]
+async fn publish_of_corrupt_crate_is_rejected_with_400() {
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+
+    let json = serde_json::json!({
+        "name": "corrupt", "vers": "1.0.0", "deps": [], "features": {},
+        "authors": [], "keywords": [], "categories": [], "badges": {},
+    })
+    .to_string();
+    let data = b"definitely not a gzip'd tar";
+    let mut body = Vec::new();
+    body.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    body.extend_from_slice(json.as_bytes());
+    body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    body.extend_from_slice(data);
+
+    let response = reqwest::Client::new()
+        .put(format!("http://{addr}/api/v1/crates/new"))
+        .header("Authorization", format!("Bearer {token}"))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let errors: serde_json::Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    let details = errors["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["detail"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>()
+        .join(": ");
+    assert!(details.starts_with("invalid crate file"), "{details}");
+    assert!(!reg_root.path().join("index/co/rr/corrupt").exists());
+    assert!(!reg_root.path().join("crates/co").exists());
+}
+
 /// Build an in-memory pack tar with the given `(path, content)` entries.
 fn pack_tar(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());

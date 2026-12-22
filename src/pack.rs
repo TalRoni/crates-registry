@@ -1732,8 +1732,8 @@ mod tests {
     mod crates_in_packs {
         use super::*;
         use crate::pack_crates::CrateConflict;
+        use crate::publish::test_support::publish_body;
         use crate::publish::{crate_file_name, crate_path, index_file_name, publish_crate};
-        use bytes::Bytes;
         use git2::Repository;
         use std::collections::BTreeMap;
 
@@ -2204,20 +2204,6 @@ mod tests {
             assert_eq!(v["features2"], serde_json::json!({"serde": ["dep:serde"]}));
             assert_eq!(v["rust_version"], "1.70");
             assert!(v.get("pubtime").is_none());
-        }
-
-        fn publish_body(name: &str, vers: &str, data: &[u8]) -> Bytes {
-            let json = serde_json::json!({
-                "name": name, "vers": vers, "deps": [], "features": {},
-                "authors": [], "keywords": [], "categories": [], "badges": {},
-            })
-            .to_string();
-            let mut body = Vec::new();
-            body.extend_from_slice(&(json.len() as u32).to_ne_bytes());
-            body.extend_from_slice(json.as_bytes());
-            body.extend_from_slice(&(data.len() as u32).to_ne_bytes());
-            body.extend_from_slice(data);
-            Bytes::from(body)
         }
 
         /// Publishes and an unpack of the same crate run concurrently
