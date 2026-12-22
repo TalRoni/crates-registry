@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 
 use clap::Parser;
-use crates_registry::{download_platform_list, pack, serve, unpack, Cli, Commands};
+use crates_registry::{download_platform_list, pack, serve_with_git_limits, unpack, Cli, Commands};
 
 use itertools::Itertools;
 use tracing::subscriber::set_global_default as set_global_subscriber;
@@ -37,12 +37,14 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| serve_args.root_registry.join("token.txt"));
             let tls = serve_args.tls_config()?;
             let public_url = serve_args.effective_public_url();
-            serve(
+            let git_limits = serve_args.git_limits();
+            serve_with_git_limits(
                 &serve_args.root_registry,
                 serve_args.binding_addr,
                 public_url,
                 &token_file,
                 tls,
+                git_limits,
             )
             .await?
         }

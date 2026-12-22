@@ -17,7 +17,9 @@ use tokio::net::TcpListener;
 use tokio::spawn;
 use tokio::task::JoinHandle;
 
-use crates_registry::{load_or_generate_token, serve, unpack, PublicUrl};
+use crates_registry::{
+    load_or_generate_token, serve, serve_with_git_limits, unpack, GitBackendLimits, PublicUrl,
+};
 
 const REGISTRY: &str = "e2e-test-registry";
 
@@ -1148,6 +1150,79 @@ async fn oversized_uploads_are_rejected_before_reading_body() {
     )
     .await;
     assert!(status.starts_with("HTTP/1.1 413"), "{status}");
+}
+
+/// The git index is served through `git http-backend` with limits (#67):
+/// a normal `git clone` works, an oversize body is rejected with 413 and a
+/// client stalling mid-body is cut off with 408 at the timeout.
+#[tokio::test]
+async fn git_index_clone_and_limits() {
+    let root = tempdir().unwrap();
+    let path = root.path().to_owned();
+    let listener = get_listener_in_available_port().await;
+    let addr = listener.local_addr().unwrap();
+    let token_file = path.join("token.txt");
+    let limits = GitBackendLimits {
+        max_concurrent: 2,
+        max_body_bytes: 64 * 1024,
+        timeout: std::time::Duration::from_secs(5),
+    };
+
+    let server_path = path.clone();
+    let _handle = spawn(async move {
+        serve_with_git_limits(&server_path, listener, addr, &token_file, None, limits)
+            .await
+            .unwrap()
+    });
+    // `/me` answering means the server is up.
+    reqwest::get(format!("http://{addr}/me"))
+        .await
+        .expect("failed to fetch /me");
+
+    let clone_dir = path.join("clone");
+    let url = format!("http://{addr}/git/index");
+    let dir = clone_dir.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new("git")
+            .args(["clone", "--quiet", &url])
+            .arg(&dir)
+            .output()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "git clone failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(clone_dir.join("config.json").exists());
+
+    // 1 MiB > the 64 KiB limit; the body is never sent.
+    let status = raw_request_status(
+        addr,
+        &format!(
+            "POST /git/index/git-upload-pack HTTP/1.1\r\nHost: {addr}\r\n\
+             Content-Type: application/x-git-upload-pack-request\r\n\
+             Content-Length: 1048576\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 413"), "{status}");
+
+    // Announce a body but never send it: cut off at the 5s timeout.
+    let start = std::time::Instant::now();
+    let status = raw_request_status(
+        addr,
+        &format!(
+            "POST /git/index/git-upload-pack HTTP/1.1\r\nHost: {addr}\r\n\
+             Content-Type: application/x-git-upload-pack-request\r\n\
+             Content-Length: 100\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 408"), "{status}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
 }
 
 /// Plain-HTTP connections accept HTTP/2 with prior knowledge (h2c), as

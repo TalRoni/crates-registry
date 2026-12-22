@@ -31,7 +31,9 @@ use tracing::info;
 use crate::auth::load_or_generate_token;
 use crate::auth::with_auth;
 use crate::auth::AuthError;
-use crate::index::handle_git;
+use crate::git_backend::git_index_route;
+use crate::git_backend::GitBackend;
+use crate::git_backend::GitBackendLimits;
 use crate::index::Index;
 use crate::public_url::PublicUrl;
 use crate::publish::crate_file_name;
@@ -156,6 +158,32 @@ pub async fn serve(
     token_file: &Path,
     tls: Option<(PathBuf, PathBuf)>,
 ) -> Result<()> {
+    serve_with_git_limits(
+        root,
+        binding,
+        public_url,
+        token_file,
+        tls,
+        GitBackendLimits::default(),
+    )
+    .await
+}
+
+/// Like [`serve`], with explicit resource limits for serving the git index
+/// at `/git/index` (concurrent `git http-backend` processes, request body
+/// size and per-request timeout, see #67).
+pub async fn serve_with_git_limits(
+    root: &Path,
+    binding: impl Into<ServerBinding>,
+    public_url: impl Into<PublicUrl>,
+    token_file: &Path,
+    tls: Option<(PathBuf, PathBuf)>,
+    git_limits: GitBackendLimits,
+) -> Result<()> {
+    anyhow::ensure!(
+        git_limits.max_concurrent > 0,
+        "the git http-backend concurrency limit must be at least 1"
+    );
     let public_url: PublicUrl = public_url.into();
     let token = Arc::new(load_or_generate_token(token_file).with_context(|| {
         format!(
@@ -198,35 +226,10 @@ pub async fn serve(
         .and(warp::get())
         .map(move || warp::reply::html(me_page(&me_url)));
 
-    let path_for_git = index_folder.to_path_buf();
-    // Serve git client requests to /git/index
-    let index = warp::path("git")
-        .and(warp::path("index"))
-        .and(warp::path::tail())
-        .and(warp::method())
-        .and(warp::header::optional::<String>("Content-Type"))
-        .and(remote_addr())
-        .and(warp::body::stream())
-        .and(warp::query::raw().or_else(|_| async { Ok::<(String,), Rejection>((String::new(),)) }))
-        .and_then(
-            move |path_tail, method, content_type, remote, body, query| {
-                let mirror_path = path_for_git.clone();
-                async move {
-                    response(
-                        handle_git(
-                            mirror_path,
-                            path_tail,
-                            method,
-                            content_type,
-                            remote,
-                            body,
-                            query,
-                        )
-                        .await,
-                    )
-                }
-            },
-        );
+    // Serve git client requests to /git/index through `git http-backend`,
+    // with a concurrency cap, body size limit and timeout (#67).
+    let git_backend = Arc::new(GitBackend::new(index_folder.clone(), git_limits));
+    let index = git_index_route(git_backend, remote_addr());
     // Serve the index over cargo's sparse protocol at /index/ (#55):
     // `config.json` and crate index files only (allow-listed paths, so
     // `.git/` and anything outside the index are unreachable), with

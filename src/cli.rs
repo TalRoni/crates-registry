@@ -1,7 +1,8 @@
-use std::{net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::git_backend::GitBackendLimits;
 use crate::public_url::PublicUrl;
 
 #[derive(Parser)]
@@ -119,6 +120,20 @@ pub struct ServeArgs {
     /// otherwise.
     #[arg(long, value_parser = PublicUrl::from_str)]
     pub public_url: Option<PublicUrl>,
+    /// Maximum number of concurrent `git http-backend` processes serving
+    /// the git index (`/git/index`). Requests beyond it get
+    /// `503 Service Unavailable` with `Retry-After`.
+    #[arg(long, default_value_t = GitBackendLimits::DEFAULT_MAX_CONCURRENT, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    pub git_max_concurrent: usize,
+    /// Maximum request body size, in bytes, for the git index
+    /// (`/git/index`). Larger requests get `413 Payload Too Large`.
+    #[arg(long, default_value_t = GitBackendLimits::DEFAULT_MAX_BODY_BYTES)]
+    pub git_max_body_size: u64,
+    /// Time limit, in seconds, for a whole git index (`/git/index`) request,
+    /// including streaming the response; the request is aborted and its
+    /// `git http-backend` process killed when it is exceeded.
+    #[arg(long, default_value_t = GitBackendLimits::DEFAULT_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
+    pub git_timeout: u64,
 }
 
 impl ServeArgs {
@@ -136,6 +151,15 @@ impl ServeArgs {
             _ => Err(anyhow::anyhow!(
                 "--tls-cert and --tls-key must both be supplied together to enable HTTPS"
             )),
+        }
+    }
+
+    /// The resource limits for serving the git index.
+    pub fn git_limits(&self) -> GitBackendLimits {
+        GitBackendLimits {
+            max_concurrent: self.git_max_concurrent,
+            max_body_bytes: self.git_max_body_size,
+            timeout: Duration::from_secs(self.git_timeout),
         }
     }
 
@@ -166,6 +190,9 @@ mod tests {
             tls_cert,
             tls_key,
             public_url: None,
+            git_max_concurrent: GitBackendLimits::DEFAULT_MAX_CONCURRENT,
+            git_max_body_size: GitBackendLimits::DEFAULT_MAX_BODY_BYTES,
+            git_timeout: GitBackendLimits::DEFAULT_TIMEOUT.as_secs(),
         }
     }
 
@@ -314,5 +341,37 @@ mod tests {
             "https://crates.example.org/some/path",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn cli_git_backend_limits() {
+        let serve = |extra: &[&str]| {
+            let mut args = vec!["crates-registry", "serve", "--root-registry", "/tmp/r"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args).map(|cli| match cli.command {
+                Commands::Serve(a) => a.git_limits(),
+                _ => panic!("expected serve"),
+            })
+        };
+
+        assert_eq!(serve(&[]).unwrap(), GitBackendLimits::default());
+        assert_eq!(
+            serve(&[
+                "--git-max-concurrent",
+                "4",
+                "--git-max-body-size",
+                "65536",
+                "--git-timeout",
+                "30",
+            ])
+            .unwrap(),
+            GitBackendLimits {
+                max_concurrent: 4,
+                max_body_bytes: 65536,
+                timeout: Duration::from_secs(30),
+            }
+        );
+        assert!(serve(&["--git-max-concurrent", "0"]).is_err());
+        assert!(serve(&["--git-timeout", "0"]).is_err());
     }
 }
