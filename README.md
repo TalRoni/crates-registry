@@ -139,6 +139,14 @@ $ crates-registry serve --root-registry /registry \
 
 The sparse index (`/index/`) does not spawn processes and is not affected.
 
+Processes killed because of these limits are reaped, including descendants
+of `git http-backend` that are reparented to the server when it runs as
+PID 1 (or as a child subreaper). Still, run the server under an init process
+when using containers: the provided `Dockerfile` uses
+[tini](https://github.com/krallin/tini) as its entrypoint and
+`docker-compose.yml` sets `init: true`; with plain `docker run`, add `--init`
+when using another image.
+
 ## Configuring your environment
 Once you have a server set up and running, it's time to tell your rust components to use it.
 

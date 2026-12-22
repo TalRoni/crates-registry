@@ -15,7 +15,10 @@
 //! - limit violations and errors kill and reap the child before the
 //!   response is returned; children are spawned with `kill_on_drop` (and
 //!   reaped by tokio) for the remaining case of the request being dropped
-//!   mid-body, so no processes or zombies are left behind.
+//!   mid-body, so no processes or zombies are left behind,
+//! - each child runs in its own process group, which is killed as a whole;
+//!   descendants reparented to this process (when it runs as PID 1 or a
+//!   child subreaper) are reaped too.
 
 use std::convert::Infallible;
 use std::io;
@@ -192,9 +195,9 @@ impl GitBackend {
         };
 
         let mut child = self.spawn(&request)?;
-        let stdin = child.child.stdin.take();
+        let stdin = child.child().stdin.take();
         let mut stdout = child
-            .child
+            .child()
             .stdout
             .take()
             .context("git http-backend has no stdout")?;
@@ -322,7 +325,7 @@ impl GitBackend {
         // disconnected mid-response) is killed; tokio reaps it.
         let child = BackendProcess::spawn(&mut cmd).context("failed to spawn git http-backend")?;
         #[cfg(test)]
-        if let Some(pid) = child.child.id() {
+        if let Some(pid) = child.child.as_ref().and_then(Child::id) {
             self.spawned.lock().unwrap().push(pid);
         }
         Ok(child)
@@ -514,8 +517,18 @@ fn response_body(
 /// would leave those running outside the concurrency cap. So the whole
 /// process group is killed: explicitly via [`Self::kill_and_reap`], and on
 /// drop if the wrapper hasn't been reaped yet.
+///
+/// Killed descendants of the wrapper are reparented to init, or to the
+/// nearest child subreaper. When this server *is* init (e.g. as PID 1 of a
+/// container started without `--init`), nobody else would ever reap them,
+/// so after reaping the wrapper the remaining members of its process group
+/// are reaped as well (see [`reap_orphaned_group`]).
 struct BackendProcess {
-    child: Child,
+    /// Always `Some`, except while being dropped.
+    child: Option<Child>,
+    /// The process group ID (the wrapper's PID).
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
 }
 
 impl BackendProcess {
@@ -525,9 +538,18 @@ impl BackendProcess {
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        let child = cmd.spawn()?;
         Ok(Self {
-            child: cmd.spawn()?,
+            #[cfg(unix)]
+            pgid: child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()),
+            child: Some(child),
         })
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("child is only taken when dropped")
     }
 
     /// SIGKILL every process in the group, unless the wrapper (the group
@@ -537,7 +559,8 @@ impl BackendProcess {
         #[cfg(unix)]
         if let Some(pid) = self
             .child
-            .id()
+            .as_ref()
+            .and_then(Child::id)
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
         {
             // SAFETY: `killpg` has no memory safety preconditions.
@@ -550,26 +573,104 @@ impl BackendProcess {
         }
     }
 
-    /// Kill the process group and wait for the wrapper to exit.
+    /// Kill the process group, wait for the wrapper to exit and reap the
+    /// group members reparented to this process.
     async fn kill_and_reap(&mut self) {
         self.kill_group();
-        if let Err(err) = self.child.kill().await {
-            warn!("failed to kill git http-backend: {}", err);
+        let child = self.child();
+        // An already reaped wrapper (e.g. after `wait` reported a failure)
+        // can't be killed again.
+        if child.id().is_some() {
+            if let Err(err) = child.kill().await {
+                warn!("failed to kill git http-backend: {}", err);
+            }
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            reap_orphaned_group(pgid).await;
         }
     }
 
     /// Wait for the wrapper to exit on its own (by then it has waited for
     /// the rest of the group).
     async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        self.child.wait().await
+        self.child().wait().await
     }
 }
 
 impl Drop for BackendProcess {
     fn drop(&mut self) {
-        // `kill_on_drop` additionally kills the wrapper, which tokio then
-        // reaps in the background.
         self.kill_group();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Wrapper already reaped: the group was reaped with it (or it
+        // finished on its own after waiting for its descendants).
+        if child.id().is_none() {
+            return;
+        }
+        #[cfg(unix)]
+        if let (Some(pgid), Ok(runtime)) = (self.pgid, tokio::runtime::Handle::try_current()) {
+            runtime.spawn(async move {
+                // Already killed with its group above.
+                if let Err(err) = child.wait().await {
+                    warn!("failed to wait for git http-backend: {}", err);
+                }
+                reap_orphaned_group(pgid).await;
+            });
+            return;
+        }
+        // Otherwise `kill_on_drop` kills the wrapper, which tokio then reaps
+        // in the background.
+        drop(child);
+    }
+}
+
+/// How long [`reap_orphaned_group`] waits for killed group members to exit.
+#[cfg(unix)]
+const GROUP_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Reap the members of the (killed) process group `pgid` that were
+/// reparented to this process, which happens when it is init (PID 1) or a
+/// child subreaper; otherwise they are someone else's children and this
+/// returns at once.
+///
+/// Must only be called after the group leader (the wrapper spawned via
+/// tokio, whose PID is `pgid`) has been reaped, so this never takes a child
+/// from tokio. `waitpid(-pgid)` only considers that group, so other children
+/// are left alone. The group ID can't be reused while any member, even a
+/// zombie, still exists; `ECHILD` means none of them is left as our child.
+#[cfg(unix)]
+async fn reap_orphaned_group(pgid: libc::pid_t) {
+    let deadline = Instant::now() + GROUP_REAP_TIMEOUT;
+    loop {
+        // Reap every member that has exited so far.
+        loop {
+            let mut status = 0;
+            // SAFETY: `waitpid` only writes to the valid `status` pointer.
+            let pid = unsafe { libc::waitpid(-pgid, &mut status, libc::WNOHANG) };
+            if pid > 0 {
+                continue;
+            }
+            if pid == 0 {
+                // Members are still exiting (they have been SIGKILLed).
+                break;
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ECHILD) => return,
+                _ => {
+                    warn!("failed to reap git http-backend process group: {}", err);
+                    return;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            warn!("git http-backend process group {} not fully reaped", pgid);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -1080,7 +1181,7 @@ mod tests {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null());
             let mut process = BackendProcess::spawn(&mut cmd).unwrap();
-            let pgid = process.child.id().unwrap();
+            let pgid = process.child().id().unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 while live_group_members(pgid).len() < 3 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1102,6 +1203,130 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("on drop: {:?}", live_group_members(pgid)));
             }
+        }
+    }
+
+    /// Set in the environment of the subprocess running [`subreaper_child`].
+    #[cfg(target_os = "linux")]
+    const SUBREAPER_ENV: &str = "CRATES_REGISTRY_TEST_SUBREAPER_CHILD";
+
+    /// Zombie children of this process, as `(pid, comm)`.
+    #[cfg(target_os = "linux")]
+    fn zombie_children() -> Vec<(u32, String)> {
+        let me = std::process::id();
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| {
+                let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let (head, rest) = stat.rsplit_once(") ")?;
+                let comm = head.split_once(" (")?.1.to_string();
+                let mut fields = rest.split(' ');
+                let state = fields.next()?;
+                let ppid: u32 = fields.next()?.parse().ok()?;
+                (ppid == me && state == "Z").then_some((pid, comm))
+            })
+            .collect()
+    }
+
+    /// Regression test: when the server is init (PID 1, as in the Docker
+    /// image without `--init`) or a child subreaper, the descendants of a
+    /// killed `git http-backend` are reparented to it, and must be reaped
+    /// rather than left as zombies. Runs [`subreaper_child`] in a
+    /// subprocess, since being a subreaper affects the whole process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn aborted_requests_leave_no_zombies_as_subreaper() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_backend::tests::subreaper_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SUBREAPER_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "subreaper child failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "subreaper child did not run:\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// Body of [`aborted_requests_leave_no_zombies_as_subreaper`]; does
+    /// nothing unless run by it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn subreaper_child() {
+        if std::env::var_os(SUBREAPER_ENV).is_none() {
+            return;
+        }
+        // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER)` has no memory safety
+        // preconditions.
+        let ret = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        assert_eq!(ret, 0, "{}", io::Error::last_os_error());
+
+        // Oversize streamed bodies: 413, with the child killed while
+        // `git-http-backend` (and below it `upload-pack`) are running.
+        let repo = index_repo().await;
+        let backend = GitBackend::new(
+            repo.path().to_path_buf(),
+            limits(4, 1024, Duration::from_secs(10)),
+        );
+        for _ in 0..5 {
+            let body = Box::pin(
+                stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"0032want ")) }).chain(
+                    stream::once(async {
+                        // Let http-backend start its descendants.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Ok(Bytes::from(vec![b'0'; 2048]))
+                    }),
+                ),
+            );
+            let resp = backend.handle(upload_pack_post(None), body).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            // Reaped before the response was returned.
+            assert_eq!(zombie_children(), []);
+        }
+        assert_all_reaped(&backend).await;
+
+        // A group whose members are certain to be orphaned: the `sleep`s
+        // outlive the killed `sh`. Both explicitly and on drop.
+        for explicit in [true, false] {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30 & sleep 30 & wait"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            let mut process = BackendProcess::spawn(&mut cmd).unwrap();
+            let pgid = process.child().id().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while live_group_members(pgid).len() < 3 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("descendants not started");
+
+            if explicit {
+                process.kill_and_reap().await;
+                assert_eq!(zombie_children(), []);
+            } else {
+                drop(process);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !(reaped(pgid) && zombie_children().is_empty()) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("on drop: zombies {:?}", zombie_children()));
+            }
+            assert!(reaped(pgid), "{:?}", live_group_members(pgid));
         }
     }
 }

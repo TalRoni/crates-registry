@@ -21,9 +21,13 @@ RUN cargo build --release
 
 FROM debian:bookworm
 
-RUN apt update && apt install -y git
+# tini runs as PID 1 and reaps orphaned processes (e.g. descendants of
+# killed `git http-backend` processes).
+RUN apt update && apt install -y git tini
 RUN git config --global user.name "Crates Registry"
 RUN git config --global user.email "crates@registry.com"
 COPY --from=rust-builder /code/target/release/crates-registry ./
 WORKDIR /
-ENTRYPOINT [ "./crates-registry"]
+# `-s` registers tini as a child subreaper, so it also works (without a
+# warning) when the container is started with `--init`.
+ENTRYPOINT [ "/usr/bin/tini", "-s", "--", "./crates-registry"]

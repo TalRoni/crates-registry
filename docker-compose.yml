@@ -2,6 +2,7 @@ version: '3.8'
 services:
   packing:
     image: crates-registry:latest
+    init: true
     volumes:
       - /path/to/folder:/folder
     environment:
@@ -9,6 +10,7 @@ services:
     command: "pack --rust-versions 1.68.0 --platforms x86_64-unknown-linux-gnu --pack-file /folder/packed_file.tar"
   unpacking:
     image: crates-registry:latest
+    init: true
     volumes:
       - /path/to/folder:/folder
       - /path/to/registry:/registry
@@ -17,6 +19,7 @@ services:
     command: "unpack --packed-file /folder/packed_file.tar --root-registry /registry"
   serving:
     image: crates-registry:latest
+    init: true
     volumes:
       - /path/to/registry:/registry
     environment:
