@@ -852,6 +852,19 @@ mod tests {
             .collect()
     }
 
+    /// Poll until [`reaped`] holds (up to 5s). Killed descendants are
+    /// reparented to whatever reaper the test process has and may still be
+    /// exiting for a moment, so a single immediate check is racy.
+    async fn eventually_reaped(pid: u32) -> bool {
+        for _ in 0..250 {
+            if reaped(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        reaped(pid)
+    }
+
     fn spawned(backend: &GitBackend) -> Vec<u32> {
         backend.spawned.lock().unwrap().clone()
     }
@@ -1023,7 +1036,11 @@ mod tests {
         // Reaped synchronously, before the response was returned.
         let pids = spawned(&backend);
         assert_eq!(pids.len(), 1);
-        assert!(reaped(pids[0]), "git http-backend {} not reaped", pids[0]);
+        assert!(
+            eventually_reaped(pids[0]).await,
+            "git http-backend {} not reaped",
+            pids[0]
+        );
         assert_eq!(backend.permits.available_permits(), 4);
     }
 
@@ -1113,7 +1130,11 @@ mod tests {
         })
         .await
         .expect("slot not freed after the deadline");
-        assert!(reaped(pids[0]), "git http-backend {} not reaped", pids[0]);
+        assert!(
+            eventually_reaped(pids[0]).await,
+            "git http-backend {} not reaped",
+            pids[0]
+        );
 
         // The truncated body ends with an error instead of looking complete.
         let mut body = http_body_util::BodyStream::new(resp.into_body());
@@ -1192,7 +1213,11 @@ mod tests {
 
             if explicit {
                 process.kill_and_reap().await;
-                assert!(reaped(pgid), "explicit: {:?}", live_group_members(pgid));
+                assert!(
+                    eventually_reaped(pgid).await,
+                    "explicit: {:?}",
+                    live_group_members(pgid)
+                );
             } else {
                 drop(process);
                 tokio::time::timeout(Duration::from_secs(5), async {
