@@ -16,9 +16,10 @@ $ cargo install crates-registry
 ```
 Also available in docker (recommended for serving use):
 ```bash
-$ docker run -d --name crates-registry -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:80 crates-registry:latest serve -b 0.0.0.0:80 -s <server ip>:80 --root-registry /registry
+$ docker run -d --name crates-registry --stop-timeout 40 -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:8080 crates-registry:latest serve -b 0.0.0.0:8080 -s <server ip>:80 --root-registry /registry
 ```
-(See [Serving](#serving) for what `-b` and `-s` do and how to adjust them.)
+(See [Serving](#serving) for what `-b` and `-s` do and how to adjust them, and
+[Running in Docker](#running-in-docker-non-root) for volume ownership.)
 
 ## Usage
 There are several possible uses:
@@ -78,13 +79,50 @@ with an "already exist" error.
 The Crates Registry provides an HTTP server that can handle serving the crates and rustup installations fast and at scale.
 serving example:
 ```bash
-$ docker run -d --name crates-registry -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:80 crates-registry:latest serve -b 0.0.0.0:80 -s <server ip>:80 --root-registry /registry
+$ docker run -d --name crates-registry --stop-timeout 40 -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:8080 crates-registry:latest serve -b 0.0.0.0:8080 -s <server ip>:80 --root-registry /registry
 ```
 (Modify /path/to/mirror-folder, the port and `<server ip>` as needed.) `-b`/`--binding-addr` is the address the
 server listens on inside the container (default `0.0.0.0:5000`), so it must match the container side of `-p`.
 `-s`/`--server-addr` is the `ip:port` clients use to reach the server (so its port is the host side of `-p`);
 it is advertised to cargo unless `--public-url` is given (see [Public URL](#public-url-dns-name--reverse-proxy)).
 Run `crates-registry serve --help` for all available options.
+
+#### Running in Docker (non-root)
+The image runs `crates-registry` as the unprivileged user `registry` with the fixed
+**UID 10001 / GID 10001** (`HOME=/home/registry`, where the git identity used for index
+commits is configured). Because of that:
+
+* **Port:** the examples listen on the unprivileged port `8080` inside the container
+  (`-b 0.0.0.0:8080`) and publish it as host port 80 (`-p 80:8080`), so no `NET_BIND_SERVICE`
+  capability is needed on any runtime (Kubernetes, podman, older Docker). The host side of
+  `-p` can be any port. Pass `-b` explicitly: without it `serve` listens on its default
+  `0.0.0.0:5000`.
+* **Volumes:** the registry directory must be writable by UID 10001. `/registry` in the image
+  is owned by it, so an empty *named* volume (`-v registry-data:/registry`; `docker-compose.yml`
+  uses one called `registry`, which compose names `<project>_registry`, see `docker volume ls`)
+  works out of the box. For a bind-mounted host folder, chown it first:
+  `sudo chown -R 10001:10001 /path/to/mirror-folder` (the same applies to folders used by
+  `pack`/`unpack`).
+* **Upgrading from an image that ran as root:** existing registry folders/volumes are owned by
+  root, and `serve` fails on startup with a permission/ownership error (e.g. from git or
+  when writing `token.txt`). Fix the ownership
+  once with `sudo chown -R 10001:10001 /path/to/mirror-folder` (for a named volume:
+  `docker run --rm -u 0 -v registry-data:/registry --entrypoint chown crates-registry:latest -R 10001:10001 /registry`).
+  Running the container as root again (`--user 0`) also works but is not recommended.
+* **Other UIDs:** to match an existing host user instead, build with
+  `docker build --build-arg REGISTRY_UID=<uid> --build-arg REGISTRY_GID=<gid> .`
+
+#### Graceful shutdown
+On SIGTERM (`docker stop`, Kubernetes pod termination) or SIGINT (Ctrl-C), `serve` stops
+accepting new connections, closes idle ones and lets requests already in flight (e.g. a
+publish or a pack-file upload) finish for up to `--shutdown-timeout` seconds (default 30),
+then exits with status 0. This works for plain HTTP and TLS. The container's stop timeout
+should be a bit longer than that, otherwise Docker sends SIGKILL first: use
+`docker run --stop-timeout 40` / `docker stop -t 40`, `stop_grace_period: 40s` in compose
+(as in `docker-compose.yml`), or `terminationGracePeriodSeconds` in Kubernetes. The image's
+entrypoint already runs under [tini](https://github.com/krallin/tini) (exec form), which
+forwards signals and reaps orphaned `git` helper processes, so `docker run --init` is not
+needed.
 
 #### Serving over HTTPS
 By default the server serves plain HTTP. To terminate TLS directly (no

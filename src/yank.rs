@@ -70,7 +70,7 @@ pub async fn set_yanked(index: Arc<Index>, name: String, vers: String, yanked: b
         vers
     );
 
-    tokio::spawn(set_yanked_locked(index, name, vers, yanked))
+    crate::critical::spawn(set_yanked_locked(index, name, vers, yanked))
         .await
         .context("yank task failed")?
 }

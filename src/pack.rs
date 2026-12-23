@@ -835,7 +835,7 @@ pub(crate) async fn unpack_with_index(
     root_registry: &Path,
     index: Option<Arc<Index>>,
 ) -> Result<()> {
-    tokio::spawn(unpack_task(
+    crate::critical::spawn(unpack_task(
         packed_file.to_path_buf(),
         root_registry.to_path_buf(),
         index,

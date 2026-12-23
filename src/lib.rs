@@ -1,5 +1,6 @@
 mod auth;
 mod cli;
+mod critical;
 mod download;
 mod index;
 mod pack;
@@ -20,4 +21,7 @@ pub use pack::unpack;
 pub use public_url::PublicUrl;
 pub use rustup::download_platform_list;
 pub use serve::serve;
+pub use serve::serve_with_shutdown;
+pub use serve::shutdown_signal;
+pub use serve::DEFAULT_SHUTDOWN_TIMEOUT;
 pub use serve_frontend::serve_frontend;
