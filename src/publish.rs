@@ -822,12 +822,25 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 /// Whether `a` and `b` refer to the same existing file (e.g. on a
-/// case-insensitive file system).
+/// case-insensitive file system). Compares file identities rather than
+/// canonicalized paths, which keep the given spelling on Linux casefold
+/// directories (issue #50).
 fn same_file(a: &Path, b: &Path) -> bool {
-    matches!(
-        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-        (Ok(a), Ok(b)) if a == b
-    )
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        matches!(
+            (std::fs::metadata(a), std::fs::metadata(b)),
+            (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
 }
 
 /// Move `from` to `to`, creating `to`'s parent directories and removing
@@ -845,16 +858,195 @@ fn move_file(from: &Path, to: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Prefix of the temporary name used while renaming a file or directory
+/// to a different case (see [`rename_case`]). The rest of the name is the
+/// final name, so an interrupted rename can be completed (see
+/// [`complete_case_renames`]). Starts with a `.`, so [`collect_files`]
+/// skips it.
+const CASE_RENAME_PREFIX: &str = ".case-rename-";
+
+/// On a case-insensitive file system, give the existing file `to`
+/// (relative to `root`) exactly the spelling of `to`, renaming every path
+/// component whose spelling on disk differs only in case (issue #50).
+///
+/// A rename to a name that only differs in case is a no-op on some
+/// case-insensitive file systems (e.g. Linux casefold directories), so
+/// each component is renamed via a temporary name first.
+fn rename_case(root: &Path, to: &Path) -> Result<()> {
+    let mut dir = root.to_path_buf();
+    for component in to.components() {
+        let wanted = component
+            .as_os_str()
+            .to_str()
+            .with_context(|| format!("{} is not valid UTF-8", to.display()))?;
+        let actual = find_spelling(&dir, wanted)?
+            .with_context(|| format!("{} does not exist", dir.join(wanted).display()))?;
+        if actual != wanted {
+            let tmp = dir.join(format!("{CASE_RENAME_PREFIX}{wanted}"));
+            ensure!(
+                tmp.symlink_metadata().is_err(),
+                "cannot rename {} to {}: temporary path {} already exists",
+                dir.join(&actual).display(),
+                dir.join(wanted).display(),
+                tmp.display()
+            );
+            std::fs::rename(dir.join(&actual), &tmp).with_context(|| {
+                format!(
+                    "failed to move {} to {}",
+                    dir.join(&actual).display(),
+                    tmp.display()
+                )
+            })?;
+            std::fs::rename(&tmp, dir.join(wanted)).with_context(|| {
+                format!(
+                    "failed to move {} to {}",
+                    tmp.display(),
+                    dir.join(wanted).display()
+                )
+            })?;
+        }
+        dir.push(wanted);
+    }
+    Ok(())
+}
+
+/// The spelling of the entry of `dir` named `wanted`: `wanted` itself if
+/// that exists exactly, else an entry differing only in ASCII case.
+fn find_spelling(dir: &Path, wanted: &str) -> Result<Option<String>> {
+    let names = std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory {}", dir.display()))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect::<Vec<_>>();
+    Ok(names
+        .iter()
+        .find(|name| *name == wanted)
+        .or_else(|| names.iter().find(|name| name.eq_ignore_ascii_case(wanted)))
+        .cloned())
+}
+
+/// The spelling on disk of the existing path `relative` below `root`,
+/// matching each component exactly or else ignoring ASCII case.
+fn spelling_on_disk(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let mut actual = PathBuf::new();
+    for component in relative.components() {
+        let wanted = component.as_os_str().to_str()?;
+        actual.push(find_spelling(&root.join(&actual), wanted).ok()??);
+    }
+    Some(actual)
+}
+
+/// Whether `committed` holds more than one path equal to `target`
+/// ignoring ASCII case: case-variant duplicates committed before #48
+/// (e.g. on a case-sensitive host), which a case-insensitive file system
+/// cannot tell apart. Moving either to `target` would merge them, losing
+/// one crate (issue #50).
+fn has_committed_case_duplicates(committed: &[PathBuf], target: &Path) -> bool {
+    let Some(target) = target.to_str() else {
+        return true;
+    };
+    committed
+        .iter()
+        .filter(|path| {
+            path.to_str()
+                .is_some_and(|path| path.eq_ignore_ascii_case(target))
+        })
+        .count()
+        > 1
+}
+
+/// Complete [`rename_case`] renames interrupted between their two steps
+/// below `dir` (which would otherwise leave files hidden behind a
+/// temporary dot-name). Only the depths at which crate paths have
+/// components (at most two directories and a file) are inspected.
+fn complete_case_renames(dir: &Path, depth: usize) -> Result<()> {
+    let iter = match std::fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read directory {}", dir.display()))
+        }
+    };
+    let mut subdirs = Vec::new();
+    for dir_entry in iter {
+        let dir_entry =
+            dir_entry.with_context(|| format!("failed to read directory {}", dir.display()))?;
+        let name = dir_entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let mut path = dir_entry.path();
+        if let Some(wanted) = name.strip_prefix(CASE_RENAME_PREFIX) {
+            let target = dir.join(wanted);
+            if is_valid_crate_name(wanted) || is_crate_file_name(wanted) {
+                if target.exists() {
+                    warn!(
+                        "not completing rename of {} to {}: target already exists",
+                        path.display(),
+                        target.display()
+                    );
+                    continue;
+                }
+                std::fs::rename(&path, &target).with_context(|| {
+                    format!("failed to move {} to {}", path.display(), target.display())
+                })?;
+                path = target;
+            }
+        } else if name.starts_with('.') {
+            continue;
+        }
+        if depth > 0 && path.is_dir() && !path.is_symlink() {
+            subdirs.push(path);
+        }
+    }
+    for subdir in subdirs {
+        complete_case_renames(&subdir, depth - 1)?;
+    }
+    Ok(())
+}
+
+/// Whether `name` looks like a `.crate` file name.
+fn is_crate_file_name(name: &str) -> bool {
+    name.strip_suffix(".crate").is_some_and(|stem| {
+        !stem.is_empty()
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+            && !stem.contains("..")
+    })
+}
+
+/// Whether `relative` exists below `root` spelled exactly like this (on
+/// a case-insensitive file system, `Path::exists` also matches other
+/// spellings).
+fn exists_exactly(root: &Path, relative: &Path) -> bool {
+    let mut dir = root.to_path_buf();
+    for component in relative.components() {
+        let wanted = component.as_os_str();
+        let found = std::fs::read_dir(&dir)
+            .map(|iter| iter.filter_map(|e| e.ok()).any(|e| e.file_name() == wanted))
+            .unwrap_or(false);
+        if !found {
+            return false;
+        }
+        dir.push(wanted);
+    }
+    true
+}
+
 /// Move index and `.crate` files stored under a mixed-case name (as done
 /// before issue #48) to their lowercase location. Index paths (relative
-/// to `index_root`) that were moved, old and new, are appended to
-/// `changed` as they are moved, so the caller can commit them even if a
-/// later move fails.
+/// to `index_root`) that were moved are appended to `moves` as (old, new)
+/// pairs as they are moved, so the caller can commit them even if a
+/// later move fails. `committed` lists the paths in the index's `HEAD`.
 fn migrate_legacy_paths_blocking(
     index_root: &Path,
     crates_folder: &Path,
-    changed: &mut Vec<PathBuf>,
+    committed: &[PathBuf],
+    moves: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<()> {
+    complete_case_renames(index_root, 2)?;
+    complete_case_renames(crates_folder, 2)?;
+
     let mut files = Vec::new();
     collect_files(index_root, &mut files)?;
     files.sort();
@@ -889,7 +1081,18 @@ fn migrate_legacy_paths_blocking(
         if relative != expected {
             let target = index_root.join(&expected);
             if target.exists() {
-                if !same_file(&file, &target) {
+                if same_file(&file, &target) && !has_committed_case_duplicates(committed, &expected)
+                {
+                    // Case-insensitive file system: the lowercase path
+                    // names this very file, so fix the spelling on disk
+                    // (packs copy it; it may already be right if a
+                    // sibling's move renamed the directories) and move it
+                    // in git (issue #50).
+                    if !exists_exactly(index_root, &expected) {
+                        rename_case(index_root, &expected)?;
+                    }
+                    moves.push((relative.clone(), expected));
+                } else {
                     warn!(
                         "cannot move index file {} to {}: target already exists; \
                          resolve the conflicting crates manually",
@@ -906,8 +1109,7 @@ fn migrate_legacy_paths_blocking(
                 }
             } else {
                 move_file(&file, &target, index_root)?;
-                changed.push(relative.clone());
-                changed.push(expected);
+                moves.push((relative.clone(), expected));
             }
         }
 
@@ -918,14 +1120,18 @@ fn migrate_legacy_paths_blocking(
             let old = crates_folder
                 .join(raw_crate_path(&entry.name))
                 .join(format!("{}-{}.crate", entry.name, entry.vers));
-            let new = crates_folder
-                .join(crate_path(&entry.name))
-                .join(crate_file_name(&entry.name, &entry.vers));
+            let new_relative =
+                crate_path(&entry.name).join(crate_file_name(&entry.name, &entry.vers));
+            let new = crates_folder.join(&new_relative);
             if old == new || !old.is_file() {
                 continue;
             }
             if new.exists() {
-                if !same_file(&old, &new) {
+                if same_file(&old, &new) {
+                    if !exists_exactly(crates_folder, &new_relative) {
+                        rename_case(crates_folder, &new_relative)?;
+                    }
+                } else {
                     warn!(
                         "cannot move crate file {} to {}: target already exists",
                         old.display(),
@@ -949,28 +1155,32 @@ pub async fn migrate_legacy_paths(index: &Index, crates_folder: &Path) -> Result
 
     let index_root = index.root().to_path_buf();
     let crates_folder = crates_folder.to_path_buf();
-    let (changed, result) = tokio::task::spawn_blocking(move || {
-        let mut changed = Vec::new();
-        let result = migrate_legacy_paths_blocking(&index_root, &crates_folder, &mut changed);
-        (changed, result)
+    let committed = index.committed_files().await?;
+    let (committed, mut moves, result) = tokio::task::spawn_blocking(move || {
+        let mut moves = Vec::new();
+        let result =
+            migrate_legacy_paths_blocking(&index_root, &crates_folder, &committed, &mut moves);
+        (committed, moves, result)
     })
     .await
     .context("index migration task failed")?;
-    let mut changed = changed;
 
     // Recover from an earlier run that moved index files but did not get
-    // to commit them (crash or failed commit): a tracked mixed-case index
-    // file that is gone from the working tree while its lowercase
-    // counterpart exists is staged as moved, too.
-    for deleted in index.deleted_files().await? {
-        let Some(file_name) = deleted.file_name().and_then(|n| n.to_str()) else {
+    // to commit them (crash or failed commit): a committed mixed-case
+    // index file that no longer exists under that exact spelling while
+    // its lowercase counterpart does (and is untracked) is committed as
+    // moved, too. "Exact spelling" matters on case-insensitive file
+    // systems, where the old path still resolves to the moved file.
+    for path in &committed {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_valid_crate_name(file_name) || changed.contains(&deleted) {
+        if !is_valid_crate_name(file_name) || moves.iter().any(|(old, _)| old == path) {
             continue;
         }
         let expected = crate_path(file_name).join(index_file_name(file_name));
-        if expected == deleted {
+        if &expected == path || committed.contains(&expected) || exists_exactly(index.root(), path)
+        {
             continue;
         }
         // Only treat this as a completed move if the lowercase file is
@@ -982,16 +1192,58 @@ pub async fn migrate_legacy_paths(index: &Index, crates_folder: &Path) -> Result
         if expected_path.is_file()
             && matches!(recorded_crate_name(&expected_path), Ok(Some(n)) if n == file_name)
         {
-            changed.push(deleted);
-            changed.push(expected);
+            moves.push((path.clone(), expected));
         }
     }
 
+    // On a case-insensitive file system, renaming a directory changes the
+    // spelling of everything below it, including committed files the
+    // loop above did not handle (other crates' files, unparsable files).
+    // With `core.ignorecase`, git would keep using the directory spelling
+    // of any such leftover entry for the moved files, too, so move every
+    // committed path whose spelling no longer matches the disk. The
+    // `same_file` check limits this to paths that still resolve, i.e. to
+    // case-insensitive file systems.
+    for path in &committed {
+        if moves.iter().any(|(old, _)| old == path) || exists_exactly(index.root(), path) {
+            continue;
+        }
+        let Some(actual) = spelling_on_disk(index.root(), path) else {
+            continue;
+        };
+        if &actual == path
+            || !index.root().join(&actual).is_file()
+            || !same_file(&index.root().join(path), &index.root().join(&actual))
+        {
+            continue;
+        }
+        if has_committed_case_duplicates(&committed, &actual) {
+            // Case-variant duplicates committed before #48 (e.g. from a
+            // case-sensitive host); only one of them can exist on this
+            // file system. Leave them for manual resolution.
+            warn!(
+                "not moving {} to {} in the index: a case variant of it is committed, too; \
+                 resolve the conflicting crates manually",
+                path.display(),
+                actual.display()
+            );
+            continue;
+        }
+        moves.push((path.clone(), actual));
+    }
+
     // Commit whatever was moved, even if a later move failed, so the
-    // served index never lags behind the working tree.
-    if !changed.is_empty() {
+    // served index never lags behind the working tree. Removals are
+    // explicit: on a case-insensitive file system the old path still
+    // "exists" (issue #50).
+    if !moves.is_empty() {
+        let (removed, added): (Vec<_>, Vec<_>) = moves.into_iter().unzip();
         index
-            .add_and_commit(&changed, "Move crate index files to lowercase paths")
+            .commit_changes(
+                &added,
+                &removed,
+                "Move crate index files to lowercase paths",
+            )
             .await
             .context("failed to commit migrated index files")?;
     }
@@ -1455,7 +1707,10 @@ mod tests {
 
     impl Registry {
         async fn new() -> Self {
-            let root = tempdir().unwrap();
+            Self::new_with_root(tempdir().unwrap()).await
+        }
+
+        async fn new_with_root(root: TempDir) -> Self {
             let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
             let index = Arc::new(
                 Index::new(root.path().join("index"), &addr.into())
@@ -2168,6 +2423,430 @@ mod tests {
             .statuses(Some(git2::StatusOptions::new().include_untracked(true)))
             .unwrap();
         assert_eq!(statuses.len(), 0, "working tree not clean after migration");
+    }
+
+    /// Environment variable naming a directory on a case-insensitive file
+    /// system to run the case-insensitive migration tests in (CI mounts
+    /// one; see the workflow). Without it, the tests run in the default
+    /// temporary directory if that happens to be case-insensitive (macOS,
+    /// Windows) and are skipped otherwise.
+    const CASE_INSENSITIVE_TMPDIR: &str = "CRATES_REGISTRY_CASE_INSENSITIVE_TMPDIR";
+
+    /// Whether `dir` is on a case-insensitive file system.
+    fn is_case_insensitive(dir: &Path) -> bool {
+        let probe = tempfile::Builder::new()
+            .prefix("CaseProbe")
+            .tempfile_in(dir)
+            .unwrap();
+        let name = probe.path().file_name().unwrap().to_str().unwrap();
+        dir.join(name.to_ascii_lowercase()).exists()
+    }
+
+    /// A temporary directory on a case-insensitive file system, if one is
+    /// available (see [`CASE_INSENSITIVE_TMPDIR`]).
+    fn case_insensitive_tempdir() -> Option<TempDir> {
+        if let Some(dir) = std::env::var_os(CASE_INSENSITIVE_TMPDIR) {
+            let root = tempfile::tempdir_in(&dir).unwrap();
+            assert!(
+                is_case_insensitive(root.path()),
+                "{CASE_INSENSITIVE_TMPDIR}={} is not case-insensitive",
+                Path::new(&dir).display()
+            );
+            return Some(root);
+        }
+        let root = tempdir().unwrap();
+        if is_case_insensitive(root.path()) {
+            Some(root)
+        } else {
+            eprintln!("skipping: no case-insensitive file system (set {CASE_INSENSITIVE_TMPDIR})");
+            None
+        }
+    }
+
+    /// Paths of all entries in the `HEAD` tree of the repository at `root`.
+    fn committed_paths(root: &Path) -> Vec<String> {
+        let repo = Repository::open(root).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let mut paths = Vec::new();
+        tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
+            if entry.kind() == Some(git2::ObjectType::Blob) {
+                paths.push(format!("{dir}{}", entry.name().unwrap()));
+            }
+            git2::TreeWalkResult::Ok
+        })
+        .unwrap();
+        paths.sort();
+        paths
+    }
+
+    /// On a case-insensitive file system (macOS/Windows hosts), the legacy
+    /// path and the lowercase path are the same file, so a plain rename is
+    /// a no-op. The migration must still rename the file (and its
+    /// directories) on disk and move it in git, or the git index keeps
+    /// serving `My/Cr/MyCrate`, which cargo never requests (issue #50).
+    #[tokio::test]
+    async fn legacy_paths_are_migrated_on_case_insensitive_fs() {
+        let Some(root) = case_insensitive_tempdir() else {
+            return;
+        };
+        let registry = Registry::new_with_root(root).await;
+        let root = registry.index.root().to_path_buf();
+
+        let legacy_index = to_string(&sample_entry("MyCrate", "1.0.0", "abc")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(root.join("My/Cr/MyCrate"), &legacy_index).unwrap();
+        std::fs::create_dir_all(root.join("3/A")).unwrap();
+        std::fs::write(
+            root.join("3/A/Abc"),
+            to_string(&sample_entry("Abc", "0.1.0", "def")).unwrap(),
+        )
+        .unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate", "3/A/Abc"], "legacy")
+            .await
+            .unwrap();
+        std::fs::create_dir_all(registry.crates.join("My/Cr")).unwrap();
+        std::fs::write(registry.crates.join("My/Cr/MyCrate-1.0.0.crate"), b"one").unwrap();
+        registry.publish("plain", "1.0.0", b"p").await.unwrap();
+
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        // Git serves the lowercase paths only, with the legacy content.
+        assert_eq!(
+            committed_paths(&root),
+            vec!["3/a/abc", "config.json", "my/cr/mycrate", "pl/ai/plain"]
+        );
+        assert_eq!(
+            registry.committed(Path::new("my/cr/mycrate")),
+            Some(legacy_index.clone())
+        );
+        // The names on disk are lowercase too (packs copy them verbatim).
+        assert_eq!(Registry::files_in(&root.join("my")), vec!["cr"]);
+        assert_eq!(Registry::files_in(&root.join("my/cr")), vec!["mycrate"]);
+        assert_eq!(Registry::files_in(&root.join("3")), vec!["a"]);
+        assert_eq!(Registry::files_in(&root.join("3/a")), vec!["abc"]);
+        assert!(Registry::files_in(&root).contains(&"my".to_string()));
+        assert!(!Registry::files_in(&root).contains(&"My".to_string()));
+        assert_eq!(
+            Registry::files_in(&registry.crates.join("my/cr")),
+            vec!["mycrate-1.0.0.crate"]
+        );
+        assert!(!Registry::files_in(&registry.crates).contains(&"My".to_string()));
+        assert_eq!(
+            std::fs::read(registry.crate_file("MyCrate", "1.0.0")).unwrap(),
+            b"one"
+        );
+        let repo = Repository::open(&root).unwrap();
+        let statuses = repo
+            .statuses(Some(git2::StatusOptions::new().include_untracked(true)))
+            .unwrap();
+        assert_eq!(statuses.len(), 0, "working tree not clean after migration");
+
+        // Idempotent.
+        let head = registry.head();
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+        assert_eq!(registry.head(), head);
+
+        // New versions land in the (single) lowercase git entry.
+        registry.publish("MyCrate", "2.0.0", b"two").await.unwrap();
+        assert_eq!(
+            committed_paths(&root),
+            vec!["3/a/abc", "config.json", "my/cr/mycrate", "pl/ai/plain"]
+        );
+        assert_eq!(
+            registry.versions("MyCrate"),
+            vec!["1.0.0".to_string(), "2.0.0".to_string()]
+        );
+    }
+
+    /// Renaming a legacy directory on a case-insensitive file system also
+    /// renames everything else in it. Committed siblings the migration
+    /// does not move itself (a mixed-case crate published there after
+    /// #48, an unparsable file) must follow in git, or with
+    /// `core.ignorecase` git keeps the old directory spelling for the
+    /// moved crate as well (issue #50 review).
+    #[tokio::test]
+    async fn case_only_migration_moves_siblings_in_git() {
+        let Some(root) = case_insensitive_tempdir() else {
+            return;
+        };
+        let registry = Registry::new_with_root(root).await;
+        let root = registry.index.root().to_path_buf();
+
+        let legacy_index = to_string(&sample_entry("MyCrate", "1.0.0", "abc")).unwrap();
+        let sibling_index = to_string(&sample_entry("MyCrX", "1.0.0", "def")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(root.join("My/Cr/MyCrate"), &legacy_index).unwrap();
+        std::fs::write(root.join("My/Cr/mycrx"), &sibling_index).unwrap();
+        std::fs::write(root.join("My/Cr/MyJunk"), "not an index file").unwrap();
+        registry
+            .index
+            .add_and_commit(
+                vec!["My/Cr/MyCrate", "My/Cr/mycrx", "My/Cr/MyJunk"],
+                "legacy",
+            )
+            .await
+            .unwrap();
+
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            committed_paths(&root),
+            vec![
+                "config.json",
+                "my/cr/MyJunk",
+                "my/cr/mycrate",
+                "my/cr/mycrx"
+            ]
+        );
+        assert_eq!(
+            registry.committed(Path::new("my/cr/mycrate")),
+            Some(legacy_index)
+        );
+        assert_eq!(
+            registry.committed(Path::new("my/cr/mycrx")),
+            Some(sibling_index)
+        );
+        let repo = Repository::open(&root).unwrap();
+        let statuses = repo
+            .statuses(Some(git2::StatusOptions::new().include_untracked(true)))
+            .unwrap();
+        assert_eq!(statuses.len(), 0, "working tree not clean after migration");
+
+        let head = registry.head();
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+        assert_eq!(registry.head(), head);
+    }
+
+    /// Commit `files` (path, content) to the index repository at `root`
+    /// as given, bypassing the working tree and `core.ignorecase`, so that
+    /// case-variant paths can be committed side by side.
+    fn commit_raw_entries(root: &Path, files: &[(&str, &str)]) {
+        let repo = Repository::open(root).unwrap();
+        let ignorecase = repo.config().unwrap().get_bool("core.ignorecase");
+        repo.config()
+            .unwrap()
+            .set_bool("core.ignorecase", false)
+            .unwrap();
+        let repo = Repository::open(root).unwrap();
+        let mut index = repo.index().unwrap();
+        for (path, content) in files {
+            let entry = git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                file_size: content.len() as u32,
+                id: git2::Oid::ZERO_SHA1,
+                flags: 0,
+                flags_extended: 0,
+                path: path.as_bytes().to_vec(),
+            };
+            index.add_frombuffer(&entry, content.as_bytes()).unwrap();
+        }
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("test", "test@test").unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "raw",
+            &tree,
+            &[&parent],
+        )
+        .unwrap();
+        if let Ok(ignorecase) = ignorecase {
+            repo.config()
+                .unwrap()
+                .set_bool("core.ignorecase", ignorecase)
+                .unwrap();
+        }
+    }
+
+    /// Case-variant duplicates committed before #48 (`My/Cr/MyCrate` and
+    /// `my/cr/mycrate`, e.g. from a case-sensitive host) can't both exist
+    /// on a case-insensitive file system. Whichever one is on disk, the
+    /// migration must not commit a move that deletes or overwrites the
+    /// other crate in the served index (issue #50 review).
+    #[tokio::test]
+    async fn committed_case_variant_duplicates_are_left_alone() {
+        for on_disk in ["My/Cr/MyCrate", "my/cr/mycrate"] {
+            let Some(root) = case_insensitive_tempdir() else {
+                return;
+            };
+            let registry = Registry::new_with_root(root).await;
+            let root = registry.index.root().to_path_buf();
+
+            let upper = to_string(&sample_entry("MyCrate", "1.0.0", "abc")).unwrap();
+            let lower = to_string(&sample_entry("mycrate", "2.0.0", "def")).unwrap();
+            commit_raw_entries(
+                &root,
+                &[("My/Cr/MyCrate", &upper), ("my/cr/mycrate", &lower)],
+            );
+            let content = if on_disk == "My/Cr/MyCrate" {
+                &upper
+            } else {
+                &lower
+            };
+            let path = root.join(on_disk);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            let head = registry.head();
+
+            // A fresh handle, as on startup, so it sees the raw commit.
+            let index = Index::open_without_config(&root).await.unwrap();
+            migrate_legacy_paths(&index, &registry.crates)
+                .await
+                .unwrap();
+
+            assert_eq!(registry.head(), head, "{on_disk}");
+            assert_eq!(
+                registry.committed(Path::new("My/Cr/MyCrate")),
+                Some(upper.clone()),
+                "{on_disk}"
+            );
+            assert_eq!(
+                registry.committed(Path::new("my/cr/mycrate")),
+                Some(lower.clone()),
+                "{on_disk}"
+            );
+            assert_eq!(&read_to_string(&path).unwrap(), content, "{on_disk}");
+        }
+    }
+
+    /// The committed spelling of a legacy index file may differ from the
+    /// one on disk (e.g. a publish after #48 on a case-insensitive file
+    /// system replaced `My/Cr/MyCrate` by a file named `mycrate`, while
+    /// git kept the old entry). That is the same crate, not a conflict.
+    #[tokio::test]
+    async fn legacy_file_respelled_on_disk_is_migrated() {
+        let Some(root) = case_insensitive_tempdir() else {
+            return;
+        };
+        let registry = Registry::new_with_root(root).await;
+        let root = registry.index.root().to_path_buf();
+
+        let legacy_index = to_string(&sample_entry("MyCrate", "1.0.0", "abc")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(root.join("My/Cr/MyCrate"), &legacy_index).unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate"], "legacy")
+            .await
+            .unwrap();
+        rename_case(&root, Path::new("My/Cr/mycrate")).unwrap();
+        assert_eq!(Registry::files_in(&root.join("My/Cr")), vec!["mycrate"]);
+
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        assert_eq!(committed_paths(&root), vec!["config.json", "my/cr/mycrate"]);
+        assert_eq!(
+            registry.committed(Path::new("my/cr/mycrate")),
+            Some(legacy_index)
+        );
+        assert_eq!(Registry::files_in(&root.join("my/cr")), vec!["mycrate"]);
+        assert!(!Registry::files_in(&root).contains(&"My".to_string()));
+    }
+
+    /// A case-only migration whose renames happened on disk but whose
+    /// commit did not (crash or failed commit) is committed on the next
+    /// run, even though the old path still resolves on a case-insensitive
+    /// file system (issue #50).
+    #[tokio::test]
+    async fn interrupted_case_only_migration_is_committed_on_next_run() {
+        let Some(root) = case_insensitive_tempdir() else {
+            return;
+        };
+        let registry = Registry::new_with_root(root).await;
+        let root = registry.index.root().to_path_buf();
+
+        let legacy_index = to_string(&sample_entry("MyCrate", "1.0.0", "abc")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(root.join("My/Cr/MyCrate"), &legacy_index).unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate"], "legacy")
+            .await
+            .unwrap();
+        // Simulate the on-disk rename having happened without the commit.
+        rename_case(&root, Path::new("my/cr/mycrate")).unwrap();
+        assert_eq!(committed_paths(&root), vec!["My/Cr/MyCrate", "config.json"]);
+
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        assert_eq!(committed_paths(&root), vec!["config.json", "my/cr/mycrate"]);
+        assert_eq!(
+            registry.committed(Path::new("my/cr/mycrate")),
+            Some(legacy_index)
+        );
+        let repo = Repository::open(&root).unwrap();
+        let statuses = repo
+            .statuses(Some(git2::StatusOptions::new().include_untracked(true)))
+            .unwrap();
+        assert_eq!(statuses.len(), 0, "working tree not clean after migration");
+    }
+
+    /// A case-only rename goes through a temporary dot-name, which the
+    /// migration skips. If it was interrupted between its two steps, the
+    /// next run must complete it instead of leaving the crate hidden
+    /// (and its deletion committed).
+    #[tokio::test]
+    async fn interrupted_case_rename_is_completed_on_next_run() {
+        let Some(root) = case_insensitive_tempdir() else {
+            return;
+        };
+        let registry = Registry::new_with_root(root).await;
+        let root = registry.index.root().to_path_buf();
+
+        let legacy_index = to_string(&sample_entry("MyCrate", "1.0.0", "abc")).unwrap();
+        std::fs::create_dir_all(root.join("My/Cr")).unwrap();
+        std::fs::write(root.join("My/Cr/MyCrate"), &legacy_index).unwrap();
+        registry
+            .index
+            .add_and_commit(vec!["My/Cr/MyCrate"], "legacy")
+            .await
+            .unwrap();
+        std::fs::create_dir_all(registry.crates.join("My/Cr")).unwrap();
+        std::fs::write(registry.crates.join("My/Cr/MyCrate-1.0.0.crate"), b"one").unwrap();
+        // Interrupted after the first step of renaming `My` to `my`, in
+        // the index and in the crates folder.
+        let tmp_dir = format!("{CASE_RENAME_PREFIX}my");
+        std::fs::rename(root.join("My"), root.join(&tmp_dir)).unwrap();
+        std::fs::rename(registry.crates.join("My"), registry.crates.join(&tmp_dir)).unwrap();
+
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            read_to_string(root.join("my/cr/mycrate")).unwrap(),
+            legacy_index
+        );
+        assert_eq!(committed_paths(&root), vec!["config.json", "my/cr/mycrate"]);
+        assert!(!Registry::files_in(&root).contains(&tmp_dir));
+        assert_eq!(
+            std::fs::read(registry.crate_file("MyCrate", "1.0.0")).unwrap(),
+            b"one"
+        );
+        assert!(!Registry::files_in(&registry.crates).contains(&tmp_dir));
     }
 
     /// Pre-#48 case collision: `MyCrate` (legacy path) and `mycrate`

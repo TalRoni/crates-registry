@@ -16,8 +16,24 @@ jobs:
       - name: Build Docker image
         run: docker build --target rust-builder -t crates-registry-test .
 
+      # Some migration tests (#50) need a case-insensitive file system, as
+      # on macOS/Windows hosts; provide one via an ext4 casefold directory.
+      - name: Provide a case-insensitive directory
+        run: |
+          truncate -s 256M "$RUNNER_TEMP/casefold.img"
+          mkfs.ext4 -q -O casefold "$RUNNER_TEMP/casefold.img"
+          sudo mkdir -p /mnt/casefold
+          sudo mount -o loop "$RUNNER_TEMP/casefold.img" /mnt/casefold
+          sudo mkdir /mnt/casefold/fold
+          sudo chattr +F /mnt/casefold/fold
+          sudo chmod 1777 /mnt/casefold/fold
+
       - name: Run tests in the Docker container
-        run: docker run crates-registry-test cargo test
+        run: >-
+          docker run
+          -v /mnt/casefold/fold:/casefold
+          -e CRATES_REGISTRY_CASE_INSENSITIVE_TMPDIR=/casefold
+          crates-registry-test cargo test
 
   lint:
     runs-on: ubuntu-latest
