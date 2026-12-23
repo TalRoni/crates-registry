@@ -153,6 +153,38 @@ path prefix (e.g. `https://host/registry`) is not supported, since all routes
 are served at the root. Changing it (or the derived default) and restarting rewrites and
 commits `config.json` automatically.
 
+#### Git index limits
+The git index (`/git/index`) is served by running one `git http-backend`
+process per request. Since it needs no authentication, it is protected by
+these limits:
+```bash
+$ crates-registry serve --root-registry /registry \
+    --git-max-concurrent 16 --git-max-body-size 10485760 --git-timeout 600
+```
+- `--git-max-concurrent` (default 16, at least 1): maximum number of
+  concurrent `git http-backend` processes. Further requests get
+  `503 Service Unavailable` with a `Retry-After` header; git and cargo
+  report the error and can simply be retried.
+- `--git-max-body-size` (bytes, default 10 MiB): maximum request body size.
+  Larger requests get `413 Payload Too Large` and their process is killed.
+  Request bodies are only fetch negotiations, which are small.
+- `--git-timeout` (seconds, default 600, at least 1): time limit for a whole
+  request, including streaming the response (e.g. a full clone of the index).
+  A request exceeding it (such as a client that stops reading) is aborted and
+  its processes killed. Receiving the request body and starting the response
+  must also finish within 30 seconds (or `--git-timeout` if that is shorter),
+  so a client that stalls mid-upload can't hold a slot for long.
+
+The sparse index (`/index/`) does not spawn processes and is not affected.
+
+Processes killed because of these limits are reaped, including descendants
+of `git http-backend` that are reparented to the server when it runs as
+PID 1 (or as a child subreaper). Still, run the server under an init process
+when using containers: the provided image already runs it under
+[tini](https://github.com/krallin/tini) (see [Graceful shutdown](#graceful-shutdown)),
+which is registered as a child subreaper so adding `docker run --init` is
+harmless; with another image, add `--init`.
+
 ## Configuring your environment
 Once you have a server set up and running, it's time to tell your rust components to use it.
 

@@ -316,3 +316,91 @@ async fn shutdown_timeout_bounds_the_drain() {
         "--shutdown-timeout 1 must bound the drain, exited after {elapsed:?}"
     );
 }
+
+/// PIDs of live (non-zombie) processes whose environment has a
+/// `GIT_PROJECT_ROOT` under `root`, i.e. `git http-backend` processes (and
+/// their descendants) serving this test's registry.
+fn git_backend_processes(root: &Path) -> Vec<u32> {
+    let needle = format!("GIT_PROJECT_ROOT={}", root.display());
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let state = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+        // Field 3 (after the parenthesised command) is the state; skip zombies.
+        if state
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        {
+            continue;
+        }
+        let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
+            continue;
+        };
+        if environ
+            .split(|&b| b == 0)
+            .any(|var| var.starts_with(needle.as_bytes()))
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// A `/git/index` request stalled mid-body (#67) is drained like any other
+/// request, bounded by `--shutdown-timeout`, and its `git http-backend`
+/// process does not outlive the server.
+#[tokio::test]
+async fn shutdown_kills_in_flight_git_http_backend() {
+    let root = tempdir().unwrap();
+    let mut server = start_server(root.path(), false, &["--shutdown-timeout", "1"]).await;
+
+    let mut stuck = connect(server.addr, None).await;
+    let head = "POST /git/index/git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+                Content-Type: application/x-git-upload-pack-request\r\n\
+                Content-Length: 1000\r\n\r\n";
+    stuck.write_all(head.as_bytes()).await.unwrap();
+    // Part of the body, then nothing: http-backend waits for the rest.
+    stuck.write_all(b"0032want ").await.unwrap();
+    stuck.flush().await.unwrap();
+
+    let start = Instant::now();
+    while git_backend_processes(root.path()).is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "git http-backend was not spawned for the stalled request"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let signalled = Instant::now();
+    server.signal("TERM");
+    let status = server.wait_exit(Duration::from_secs(10)).await;
+    let elapsed = signalled.elapsed();
+    assert!(status.success(), "server exited with {status}");
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "server must wait for the in-flight git request, exited after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "--shutdown-timeout 1 must bound the drain, exited after {elapsed:?}"
+    );
+
+    // The process groups are SIGKILLed when the server drops the abandoned
+    // requests; give the kernel a moment to deliver it.
+    let start = Instant::now();
+    loop {
+        let left = git_backend_processes(root.path());
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "git http-backend processes outlived the server: {left:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(stuck);
+}

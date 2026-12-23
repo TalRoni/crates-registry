@@ -28,7 +28,8 @@ ARG REGISTRY_UID=10001
 ARG REGISTRY_GID=10001
 
 # tini runs as PID 1: it forwards SIGTERM/SIGINT to crates-registry (which
-# shuts down gracefully) and reaps orphaned `git` helper processes.
+# shuts down gracefully) and reaps orphaned `git` helper processes (e.g.
+# descendants of killed `git http-backend` processes, #67).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git tini ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -53,4 +54,6 @@ WORKDIR /home/registry
 # Unprivileged port used by the documented examples (`-b 0.0.0.0:8080`);
 # without `-b`, `serve` listens on its default 0.0.0.0:5000.
 EXPOSE 8080
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/crates-registry"]
+# `-s` registers tini as a child subreaper, so it also reaps orphans
+# (without a warning) when the container is started with `--init`.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/crates-registry"]
