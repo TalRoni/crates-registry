@@ -699,7 +699,7 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
     // warp drops this future, and we must not be cancelled half-way
     // between writing the index file and committing it (or rolling back).
     let crates_folder = crates_folder.to_path_buf();
-    tokio::spawn(store_crate(
+    crate::critical::spawn(store_crate(
         index,
         crates_folder,
         crate_name,

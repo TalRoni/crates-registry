@@ -134,6 +134,13 @@ pub struct ServeArgs {
     /// `git http-backend` process killed when it is exceeded.
     #[arg(long, default_value_t = GitBackendLimits::DEFAULT_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
     pub git_timeout: u64,
+    /// On SIGTERM/SIGINT, how many seconds to let in-flight requests (e.g.
+    /// a publish or pack-file upload) finish before exiting. New
+    /// connections are refused as soon as the signal arrives. Keep this
+    /// below your container stop timeout (`docker stop -t`, compose
+    /// `stop_grace_period`, Kubernetes `terminationGracePeriodSeconds`).
+    #[arg(long, value_name = "SECS", default_value_t = 30)]
+    pub shutdown_timeout: u64,
 }
 
 impl ServeArgs {
@@ -193,6 +200,7 @@ mod tests {
             git_max_concurrent: GitBackendLimits::DEFAULT_MAX_CONCURRENT,
             git_max_body_size: GitBackendLimits::DEFAULT_MAX_BODY_BYTES,
             git_timeout: GitBackendLimits::DEFAULT_TIMEOUT.as_secs(),
+            shutdown_timeout: 30,
         }
     }
 

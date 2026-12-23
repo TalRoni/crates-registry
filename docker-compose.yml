@@ -1,8 +1,16 @@
 version: '3.8'
+# The image runs as the unprivileged user `registry` (UID/GID 10001), so
+# bind-mounted host folders must be writable by it:
+#   sudo chown -R 10001:10001 /path/to/folder
+# The registry itself lives in the named volume `registry` (see the end of
+# this file). Upgrading from a setup that bind-mounted /path/to/registry:
+# either keep that bind mount (replace `registry:` below with the path) and
+# chown it as above, or copy its contents into the new volume.
+# The server listens on the unprivileged port 8080 inside the container;
+# the host side of `ports:` can still be 80.
 services:
   packing:
     image: crates-registry:latest
-    init: true
     volumes:
       - /path/to/folder:/folder
     environment:
@@ -10,20 +18,28 @@ services:
     command: "pack --rust-versions 1.68.0 --platforms x86_64-unknown-linux-gnu --pack-file /folder/packed_file.tar"
   unpacking:
     image: crates-registry:latest
-    init: true
     volumes:
       - /path/to/folder:/folder
-      - /path/to/registry:/registry
+      - registry:/registry
     environment:
       - RUST_LOG=info
     command: "unpack --packed-file /folder/packed_file.tar --root-registry /registry"
   serving:
     image: crates-registry:latest
-    init: true
     volumes:
-      - /path/to/registry:/registry
+      - registry:/registry
     environment:
       - RUST_LOG=info
     ports:
-      - 80:80
-    command: "serve --root-registry /registry -b 0.0.0.0:80 -s <server-ip>:80"
+      - 80:8080
+    # On `docker compose stop`/`down` the server gets SIGTERM, stops
+    # accepting connections and lets in-flight requests finish for up to
+    # --shutdown-timeout (default 30s); give it a bit more than that.
+    stop_grace_period: 40s
+    command: "serve --root-registry /registry -b 0.0.0.0:8080 -s <server-ip>:80"
+
+volumes:
+  # A named volume is created owned by the image's `registry` user. To use
+  # a host folder instead, replace `registry:` above with the path and
+  # chown it to 10001:10001.
+  registry:

@@ -1,7 +1,12 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 
 use clap::Parser;
-use crates_registry::{download_platform_list, pack, serve_with_git_limits, unpack, Cli, Commands};
+use crates_registry::{
+    download_platform_list, pack, serve_with_git_limits_and_shutdown, shutdown_signal, unpack, Cli,
+    Commands,
+};
 
 use itertools::Itertools;
 use tracing::subscriber::set_global_default as set_global_subscriber;
@@ -9,8 +14,21 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::time::SystemTime;
 use tracing_subscriber::FmtSubscriber;
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<()> {
+/// After `serve` has drained (or given up at `--shutdown-timeout`), don't
+/// let leftover blocking work keep the process alive indefinitely (#69).
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build tokio runtime")?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
+}
+
+async fn run() -> Result<()> {
     if std::env::var("RUST_LOG").is_err() {
         std::env::set_var("RUST_LOG", "info")
     }
@@ -38,13 +56,18 @@ async fn main() -> Result<()> {
             let tls = serve_args.tls_config()?;
             let public_url = serve_args.effective_public_url();
             let git_limits = serve_args.git_limits();
-            serve_with_git_limits(
+            // Install the SIGTERM/SIGINT handlers before startup so a stop
+            // request is never lost (#69).
+            let shutdown = shutdown_signal()?;
+            serve_with_git_limits_and_shutdown(
                 &serve_args.root_registry,
                 serve_args.binding_addr,
                 public_url,
                 &token_file,
                 tls,
                 git_limits,
+                shutdown,
+                Duration::from_secs(serve_args.shutdown_timeout),
             )
             .await?
         }
