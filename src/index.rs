@@ -306,29 +306,28 @@ impl Index {
         file_lock::lock(&self.lock_path, "the crate index").await
     }
 
-    /// Paths (relative to the root) of tracked files that are missing
-    /// from the working tree, whether or not their removal is staged.
-    pub(crate) async fn deleted_files(&self) -> Result<Vec<PathBuf>> {
+    /// Paths (relative to the root) of all files in the `HEAD` commit,
+    /// spelled exactly as committed.
+    pub(crate) async fn committed_files(&self) -> Result<Vec<PathBuf>> {
         let repository = self.repository.lock().await;
-        let mut options = git2::StatusOptions::new();
-        options.include_untracked(false).include_ignored(false);
-        let statuses = repository
-            .statuses(Some(&mut options))
-            .context("failed to retrieve git repository status")?;
-        Ok(statuses
-            .iter()
-            .filter(|s| {
-                s.status()
-                    .intersects(git2::Status::WT_DELETED | git2::Status::INDEX_DELETED)
-            })
-            .filter_map(|s| s.path().ok().map(PathBuf::from))
-            .collect())
+        let tree = repository
+            .head()
+            .and_then(|head| head.peel_to_tree())
+            .context("failed to retrieve HEAD tree of git repository")?;
+        let mut paths = Vec::new();
+        tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
+            if entry.kind() == Some(git2::ObjectType::Blob) {
+                if let Ok(name) = entry.name() {
+                    paths.push(Path::new(dir).join(name));
+                }
+            }
+            git2::TreeWalkResult::Ok
+        })
+        .context("failed to walk HEAD tree of git repository")?;
+        Ok(paths)
     }
 
     /// Stage `files` and create a commit with them.
-    ///
-    /// Files that no longer exist in the working tree are staged as
-    /// removals.
     ///
     /// If this fails before the commit is created, any staging done for
     /// `files` is discarded again (best effort), so that a later commit
@@ -339,8 +338,49 @@ impl Index {
         files: impl IntoIterator<Item = impl AsRef<Path>>,
         message: &str,
     ) -> Result<()> {
+        self.commit_changes(files, std::iter::empty::<PathBuf>(), message)
+            .await
+    }
+
+    /// Stage `added` (as present in the working tree) and the removal of
+    /// `removed`, and create a commit with them. Paths to remove are
+    /// given explicitly instead of being inferred from the working tree:
+    /// on a case-insensitive file system, a path that only differs in
+    /// case from an existing file still "exists" (see issue #50).
+    ///
+    /// Same failure semantics as [`Index::add_and_commit`].
+    pub(crate) async fn commit_changes(
+        &self,
+        added: impl IntoIterator<Item = impl AsRef<Path>>,
+        removed: impl IntoIterator<Item = impl AsRef<Path>>,
+        message: &str,
+    ) -> Result<()> {
         let repository = self.repository.lock().await;
 
+        let added = self.relative_paths(added)?;
+        let removed = self.relative_paths(removed)?;
+
+        if let Err(err) = Self::stage_and_commit(&repository, &added, &removed, message) {
+            let all = removed.iter().chain(&added).cloned().collect::<Vec<_>>();
+            Self::discard_staged(&repository, &all);
+            return Err(err);
+        }
+
+        // The commit exists at this point, so the change is durable and
+        // must not be reported (or rolled back) as a failure. The info
+        // for "dumb" HTTP serving is refreshed again on the next commit
+        // and on startup.
+        if let Err(err) = self.update_server_info() {
+            warn!("failed to update git server info after commit: {:#}", err);
+        }
+        Ok(())
+    }
+
+    /// Make `files` relative to the index root.
+    fn relative_paths(
+        &self,
+        files: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Result<Vec<PathBuf>> {
         let mut relative_paths = Vec::new();
         for file in files {
             let file: &Path = file.as_ref();
@@ -357,25 +397,13 @@ impl Index {
             };
             relative_paths.push(relative_path.to_path_buf());
         }
-
-        if let Err(err) = Self::stage_and_commit(&repository, &relative_paths, message) {
-            Self::discard_staged(&repository, &relative_paths);
-            return Err(err);
-        }
-
-        // The commit exists at this point, so the change is durable and
-        // must not be reported (or rolled back) as a failure. The info
-        // for "dumb" HTTP serving is refreshed again on the next commit
-        // and on startup.
-        if let Err(err) = self.update_server_info() {
-            warn!("failed to update git server info after commit: {:#}", err);
-        }
-        Ok(())
+        Ok(relative_paths)
     }
 
     fn stage_and_commit(
         repository: &Repository,
-        relative_paths: &[PathBuf],
+        added: &[PathBuf],
+        removed: &[PathBuf],
         message: &str,
     ) -> Result<()> {
         let refname = "HEAD";
@@ -384,30 +412,21 @@ impl Index {
         let mut index = repository
             .index()
             .context("failed to retrieve git repository index")?;
-        let workdir = repository.workdir();
-        for relative_path in relative_paths {
-            // A path that no longer exists in the working tree is staged
-            // as a removal (e.g. an index file that was moved to its
-            // lowercase location, see issue #48).
-            let removed = workdir.is_some_and(|dir| {
-                matches!(
-                    dir.join(relative_path).symlink_metadata(),
-                    Err(err) if err.kind() == ErrorKind::NotFound
-                )
-            });
-            if removed {
-                index
-                    .remove_path(relative_path)
-                    .context("failed to remove file from git index")?;
-            } else {
-                index
-                    .add_path(relative_path)
-                    .context("failed to add file to git index")?;
-            }
+        // Removals first: for a case-only rename on a case-insensitive
+        // file system, the old and new path match the same index entry.
+        for relative_path in removed {
             index
-                .write()
-                .context("failed to write git repository index")?;
+                .remove_path(relative_path)
+                .context("failed to remove file from git index")?;
         }
+        for relative_path in added {
+            index
+                .add_path(relative_path)
+                .context("failed to add file to git index")?;
+        }
+        index
+            .write()
+            .context("failed to write git repository index")?;
 
         let tree_id = index
             .write_tree()
@@ -789,5 +808,44 @@ mod tests {
 
         let statuses = repository.statuses(Some(&mut options)).unwrap();
         assert_eq!(statuses.len(), 0);
+    }
+
+    /// `add_and_commit` only ever adds: a path missing from the working
+    /// tree is an error, not a silently committed deletion. Removals go
+    /// through `commit_changes` explicitly (issue #50).
+    #[tokio::test]
+    async fn add_and_commit_does_not_commit_deletions() {
+        let root = tempdir().unwrap();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let index = Index::new(root.path(), &PublicUrl::from(addr))
+            .await
+            .unwrap();
+        std::fs::create_dir_all(root.path().join("3/f")).unwrap();
+        std::fs::write(root.path().join("3/f/foo"), "{}").unwrap();
+        index
+            .add_and_commit(vec!["3/f/foo"], "Add foo")
+            .await
+            .unwrap();
+        let committed = || index.committed_files();
+        assert!(committed()
+            .await
+            .unwrap()
+            .contains(&PathBuf::from("3/f/foo")));
+
+        std::fs::remove_file(root.path().join("3/f/foo")).unwrap();
+        assert!(index.add_and_commit(vec!["3/f/foo"], "Oops").await.is_err());
+        assert!(committed()
+            .await
+            .unwrap()
+            .contains(&PathBuf::from("3/f/foo")));
+
+        index
+            .commit_changes(std::iter::empty::<PathBuf>(), vec!["3/f/foo"], "Remove foo")
+            .await
+            .unwrap();
+        assert!(!committed()
+            .await
+            .unwrap()
+            .contains(&PathBuf::from("3/f/foo")));
     }
 }
