@@ -119,6 +119,13 @@ pub struct ServeArgs {
     /// otherwise.
     #[arg(long, value_parser = PublicUrl::from_str)]
     pub public_url: Option<PublicUrl>,
+    /// On SIGTERM/SIGINT, how many seconds to let in-flight requests (e.g.
+    /// a publish or pack-file upload) finish before exiting. New
+    /// connections are refused as soon as the signal arrives. Keep this
+    /// below your container stop timeout (`docker stop -t`, compose
+    /// `stop_grace_period`, Kubernetes `terminationGracePeriodSeconds`).
+    #[arg(long, value_name = "SECS", default_value_t = 30)]
+    pub shutdown_timeout: u64,
 }
 
 impl ServeArgs {
@@ -166,6 +173,7 @@ mod tests {
             tls_cert,
             tls_key,
             public_url: None,
+            shutdown_timeout: 30,
         }
     }
 

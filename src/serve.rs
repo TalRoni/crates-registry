@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
 use hyper_util::rt::TokioTimer;
 use hyper_util::server::conn::auto;
+use hyper_util::server::graceful::GracefulShutdown;
 use itertools::Itertools;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::CertificateDer;
@@ -27,6 +29,7 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use tower_service::Service;
 use tracing::info;
+use tracing::warn;
 
 use crate::auth::load_or_generate_token;
 use crate::auth::with_auth;
@@ -149,12 +152,50 @@ where
 /// The PEM files are loaded up front, so an unreadable or invalid
 /// certificate/key is reported as an error before any connection is
 /// accepted.
+///
+/// Serves until the process is killed; see [`serve_with_shutdown`] for a
+/// variant that stops gracefully.
 pub async fn serve(
     root: &Path,
     binding: impl Into<ServerBinding>,
     public_url: impl Into<PublicUrl>,
     token_file: &Path,
     tls: Option<(PathBuf, PathBuf)>,
+) -> Result<()> {
+    serve_with_shutdown(
+        root,
+        binding,
+        public_url,
+        token_file,
+        tls,
+        std::future::pending(),
+        DEFAULT_SHUTDOWN_TIMEOUT,
+    )
+    .await
+}
+
+/// Default for how long [`serve_with_shutdown`] lets in-flight requests
+/// finish after shutdown was requested (`serve --shutdown-timeout`).
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Like [`serve`], but shuts down gracefully once `shutdown` completes
+/// (#69): the listening socket is closed so no new connections are
+/// accepted, idle keep-alive connections are closed, and requests already
+/// in flight (e.g. a publish or a `load-pack-file` upload) are allowed to
+/// finish for up to `shutdown_timeout`. Returns `Ok(())` after the drain,
+/// also when the timeout cut it short (remaining connections are then
+/// dropped). Works the same for plain HTTP and TLS.
+///
+/// The `serve` CLI command passes [`shutdown_signal`] so `docker stop` /
+/// Kubernetes pod termination (SIGTERM) and Ctrl-C (SIGINT) stop cleanly.
+pub async fn serve_with_shutdown(
+    root: &Path,
+    binding: impl Into<ServerBinding>,
+    public_url: impl Into<PublicUrl>,
+    token_file: &Path,
+    tls: Option<(PathBuf, PathBuf)>,
+    shutdown: impl Future<Output = ()> + Send,
+    shutdown_timeout: Duration,
 ) -> Result<()> {
     let public_url: PublicUrl = public_url.into();
     let token = Arc::new(load_or_generate_token(token_file).with_context(|| {
@@ -398,7 +439,50 @@ pub async fn serve(
         }
         None => None,
     };
-    run_server(listener, warp::service(routes), tls).await
+    run_server(
+        listener,
+        warp::service(routes),
+        tls,
+        shutdown,
+        shutdown_timeout,
+    )
+    .await
+}
+
+/// Register handlers for SIGTERM and SIGINT (Ctrl-C on non-Unix) and
+/// return a future that completes when the first of them arrives.
+///
+/// The handlers are installed when this function is called, not when the
+/// future is first polled, so call it before starting to serve: a signal
+/// that arrives during startup is then not lost (as PID 1 in a container,
+/// an unhandled SIGTERM is silently ignored).
+pub fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut terminate =
+            signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+        let mut interrupt =
+            signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
+        Ok(async move {
+            let name = tokio::select! {
+                _ = terminate.recv() => "SIGTERM",
+                _ = interrupt.recv() => "SIGINT",
+            };
+            info!("received {}, shutting down gracefully", name);
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let ctrl_c =
+            tokio::signal::windows::ctrl_c().context("failed to install Ctrl-C handler")?;
+        Ok(async move {
+            let mut ctrl_c = ctrl_c;
+            ctrl_c.recv().await;
+            info!("received Ctrl-C, shutting down gracefully");
+        })
+    }
 }
 
 /// How long a client may take to complete the TLS handshake before the
@@ -449,9 +533,17 @@ fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig
     Ok(Arc::new(config))
 }
 
-/// Accept connections on `listener` forever, optionally terminating TLS,
-/// and serve each one (HTTP/1.1 or HTTP/2) with `service`.
-async fn run_server<S>(listener: TcpListener, service: S, tls: Option<TlsAcceptor>) -> Result<()>
+/// Accept connections on `listener` until `shutdown` completes, optionally
+/// terminating TLS, and serve each one (HTTP/1.1 or HTTP/2) with
+/// `service`. On shutdown, stop accepting, then drain the open connections
+/// gracefully for up to `shutdown_timeout`.
+async fn run_server<S>(
+    listener: TcpListener,
+    service: S,
+    tls: Option<TlsAcceptor>,
+    shutdown: impl Future<Output = ()>,
+    shutdown_timeout: Duration,
+) -> Result<()>
 where
     S: Service<Request<Incoming>, Response = warp::reply::Response, Error = Infallible>
         + Clone
@@ -459,8 +551,17 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
+    let graceful = GracefulShutdown::new();
+    tokio::pin!(shutdown);
     loop {
-        let (stream, remote) = match listener.accept().await {
+        let accepted = tokio::select! {
+            // Check for shutdown first so a flood of connections can't
+            // starve it.
+            biased;
+            () = &mut shutdown => break,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, remote) = match accepted {
             Ok(conn) => conn,
             // A client that went away before we accepted it is not a
             // server problem; just move on to the next connection.
@@ -476,14 +577,23 @@ where
             }
             Err(err) => {
                 // Other accept errors (e.g. running out of file
-                // descriptors) are usually transient, so back off and retry.
+                // descriptors) are usually transient, so back off and retry
+                // (but still react to shutdown while backing off).
                 tracing::error!("failed to accept connection: {}", err);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => break,
+                    () = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                }
             }
         };
         let service = service.clone();
         let tls = tls.clone();
+        // Subscribe before spawning: the shutdown drain then also waits for
+        // connections still in their TLS handshake, and a connection that
+        // completes its handshake after shutdown started is closed as soon
+        // as it has no request in flight.
+        let watcher = graceful.watcher();
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(RemoteAddr(remote));
@@ -506,13 +616,13 @@ where
                             return;
                         }
                     };
-                    builder
-                        .serve_connection(TokioIo::new(stream), service)
+                    watcher
+                        .watch(builder.serve_connection(TokioIo::new(stream), service))
                         .await
                 }
                 None => {
-                    builder
-                        .serve_connection(TokioIo::new(stream), service)
+                    watcher
+                        .watch(builder.serve_connection(TokioIo::new(stream), service))
                         .await
                 }
             };
@@ -521,6 +631,36 @@ where
             }
         });
     }
+
+    // Close the listening socket right away so new connections are
+    // refused while we drain the existing ones.
+    drop(listener);
+    let deadline = tokio::time::Instant::now() + shutdown_timeout;
+    info!(
+        "stopped accepting connections; waiting up to {:?} for {} open connection(s) to finish",
+        shutdown_timeout,
+        graceful.count()
+    );
+    let connections_done = tokio::time::timeout_at(deadline, graceful.shutdown())
+        .await
+        .is_ok();
+    // Publish/yank/pack-file merges finish their write + commit on
+    // detached tasks that can outlive their connection (e.g. the client
+    // went away); wait for those too, within the same deadline.
+    let pending = crate::critical::running();
+    if pending > 0 {
+        info!("waiting for {} index update(s) to finish", pending);
+    }
+    let critical_done = crate::critical::drain(deadline).await;
+    if connections_done && critical_done {
+        info!("shutdown complete");
+    } else {
+        warn!(
+            "shutdown timeout of {:?} elapsed with work still in flight; abandoning it",
+            shutdown_timeout
+        );
+    }
+    Ok(())
 }
 
 /// Render the `GET /me` HTML page: a cargo config snippet, instructions
@@ -741,6 +881,64 @@ mod tests {
     use super::*;
 
     use serde_json::to_string;
+
+    /// Index updates that outlive their connection (client disconnected)
+    /// are still waited for by the graceful shutdown (#69).
+    #[tokio::test]
+    async fn shutdown_waits_for_detached_critical_tasks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let route = {
+            let done = done.clone();
+            let started = started.clone();
+            warp::any().and_then(move || {
+                let done = done.clone();
+                let started = started.clone();
+                async move {
+                    crate::critical::spawn(async move {
+                        started.notify_one();
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        done.store(true, Ordering::SeqCst);
+                    })
+                    .await
+                    .unwrap();
+                    Ok::<_, Rejection>("ok")
+                }
+            })
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(run_server(
+            listener,
+            warp::service(route),
+            None,
+            async {
+                let _ = rx.await;
+            },
+            Duration::from_secs(10),
+        ));
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        started.notified().await;
+        // The client goes away mid-request; the handler future is dropped
+        // but the detached task keeps running.
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        assert!(
+            done.load(Ordering::SeqCst),
+            "server returned before the detached index update finished"
+        );
+    }
 
     #[test]
     fn registry_error_encoding() {
