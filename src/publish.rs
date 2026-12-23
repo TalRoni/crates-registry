@@ -945,7 +945,7 @@ fn migrate_legacy_paths_blocking(
 /// commit the moved index files. Intended to run once on startup, before
 /// serving requests.
 pub async fn migrate_legacy_paths(index: &Index, crates_folder: &Path) -> Result<()> {
-    let _publish_guard = index.lock_publish().await;
+    let _publish_guard = index.lock_publish().await?;
 
     let index_root = index.root().to_path_buf();
     let crates_folder = crates_folder.to_path_buf();
@@ -1018,7 +1018,7 @@ async fn store_crate(
     // happen under the publish lock; otherwise concurrent publishes of
     // the same crate can lose each other's index updates and race the
     // duplicate-version check (issue #43).
-    let _publish_guard = index.lock_publish().await;
+    let _publish_guard = index.lock_publish().await?;
 
     // Names differing only in case or `-`/`_` denote the same crate;
     // refuse to register a look-alike of an existing crate (issue #48).

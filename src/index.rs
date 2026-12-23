@@ -19,6 +19,8 @@ use tracing::warn;
 
 use git2::{Config as GitConfig, Repository, Signature};
 
+use crate::file_lock;
+use crate::file_lock::FileLock;
 use crate::public_url::PublicUrl;
 
 use serde::Deserialize;
@@ -192,6 +194,23 @@ pub struct Index {
     /// index file and the later write would drop the other's version (and
     /// the duplicate-version check would be racy). See issue #43.
     publish_lock: Mutex<()>,
+    /// File locked (`flock`) together with `publish_lock`, so writers in
+    /// other processes on the same index, such as an `unpack` CLI run next
+    /// to a live server, are serialized too (#72). It lives in the git
+    /// directory, so it is neither tracked nor served.
+    lock_path: PathBuf,
+}
+
+/// Name of the cross-process index lock file in the index' git directory.
+pub(crate) const INDEX_LOCK_FILE: &str = "crates-registry-index.lock";
+
+/// Guard returned by [`Index::lock_publish`]: holds both the in-process
+/// publish lock and the cross-process index file lock.
+pub(crate) struct PublishGuard<'a> {
+    // Fields drop in declaration order: the file lock is released before
+    // the next in-process waiter is let in.
+    _file_lock: FileLock,
+    _guard: MutexGuard<'a, ()>,
 }
 
 impl Index {
@@ -201,9 +220,14 @@ impl Index {
         P: Into<PathBuf>,
     {
         let mut index = Self::open_repository(root.into())?;
-        index.ensure_has_commit().await?;
-        index.ensure_config(public_url).await?;
-        index.update_server_info()?;
+        {
+            let _file_lock = index.lock_file().await?;
+            index.ensure_has_commit().await?;
+            index.ensure_config(public_url).await?;
+            // Under the lock: a concurrent commit by another process runs
+            // `git update-server-info` too, and they'd clash on its lock.
+            index.update_server_info()?;
+        }
 
         Ok(index)
     }
@@ -217,7 +241,10 @@ impl Index {
         P: Into<PathBuf>,
     {
         let mut index = Self::open_repository(root.into())?;
-        index.ensure_has_commit().await?;
+        {
+            let _file_lock = index.lock_file().await?;
+            index.ensure_has_commit().await?;
+        }
         Ok(index)
     }
 
@@ -248,18 +275,35 @@ impl Index {
             }
         };
 
+        let lock_path = repository.path().join(INDEX_LOCK_FILE);
         Ok(Index {
             root,
             repository: Mutex::new(repository),
             publish_lock: Mutex::new(()),
+            lock_path,
         })
     }
 
     /// Acquire the lock serializing publishes to this index (see
-    /// `publish_lock`). Hold the returned guard for the whole
+    /// `publish_lock`), then the cross-process index file lock (see
+    /// `lock_path`). Hold the returned guard for the whole
     /// read-check-write-commit sequence of a publish.
-    pub(crate) async fn lock_publish(&self) -> MutexGuard<'_, ()> {
-        self.publish_lock.lock().await
+    pub(crate) async fn lock_publish(&self) -> Result<PublishGuard<'_>> {
+        let guard = self.publish_lock.lock().await;
+        let file_lock = self.lock_file().await?;
+        Ok(PublishGuard {
+            _file_lock: file_lock,
+            _guard: guard,
+        })
+    }
+
+    /// Take only the cross-process index file lock.
+    ///
+    /// `flock` locks belong to an open file, so two `Index` values on the
+    /// same root (even in one process) serialize through it, too. Never
+    /// lock one while holding the other's guard in the same task.
+    async fn lock_file(&self) -> Result<FileLock> {
+        file_lock::lock(&self.lock_path, "the crate index").await
     }
 
     /// Paths (relative to the root) of tracked files that are missing

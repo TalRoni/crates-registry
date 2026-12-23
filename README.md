@@ -75,6 +75,15 @@ duplicates or overwrites a version. A version that exists with a *different* che
 differs in case or `-`/`_` from an existing one, rejects the whole pack. A pack that adds nothing new is rejected
 with an "already exist" error.
 
+**Unpacking into a live server:** the supported way to load a pack into a running server is `PUT
+/api/load-pack-file` (or the UI page above), which goes through the server's own locks. Running the `unpack`
+command on the same root as a live `serve` is also safe: both take cross-process file locks (`flock`) on
+`<root>/.unpack.lock` and `<root>/index/.git/crates-registry-index.lock`, so a CLI unpack and the server's
+publishes, yanks and pack loads never interleave. While the server holds a lock, `unpack` logs that it is
+waiting for it and continues once it is released. Leave the (empty) lock files in place. The root must be on a
+local filesystem with working `flock`; where locking is unsupported (some network filesystems) a warning is
+logged and only writes within one process are serialized, so don't run `unpack` next to a live server there.
+
 ### Serving
 The Crates Registry provides an HTTP server that can handle serving the crates and rustup installations fast and at scale.
 serving example:

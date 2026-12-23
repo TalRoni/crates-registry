@@ -2,6 +2,7 @@ mod auth;
 mod cli;
 mod critical;
 mod download;
+mod file_lock;
 mod git_backend;
 mod index;
 mod pack;
