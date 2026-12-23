@@ -84,7 +84,7 @@ async fn set_yanked_locked(
     let relative_path = crate_path(&name).join(index_file_name(&name));
     let path: PathBuf = index.root().join(&relative_path);
 
-    let _publish_guard = index.lock_publish().await;
+    let _publish_guard = index.lock_publish().await?;
 
     let previous = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,

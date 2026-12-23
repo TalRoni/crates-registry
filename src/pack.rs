@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use thiserror::Error;
 use tracing::{debug, info};
 
+use crate::file_lock;
 use crate::{
     cli::PackArgs,
     index::Index,
@@ -60,13 +61,19 @@ pub async fn pack(pack_args: PackArgs) -> Result<()> {
     Ok(())
 }
 
-/// Serializes unpacks within this process (a concurrent `unpack` CLI run
-/// against the same root as a running server is not covered), so two concurrent
+/// Serializes unpacks within this process, so two concurrent
 /// `/api/load-pack-file` uploads can't interleave their plan/commit
 /// phases (e.g. both deciding a file is "new" and both moving it in).
 /// Extraction and checksum verification run before it is taken. An async
 /// mutex, as it is held across the git commit of unpacked crates.
+///
+/// Unpacks in other processes on the same root (an `unpack` CLI run next to
+/// a live server) are serialized by the [`UNPACK_LOCK_FILE`] file lock,
+/// taken right after this one (#72).
 static UNPACK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Name of the cross-process unpack lock file in the registry root (#72).
+pub(crate) const UNPACK_LOCK_FILE: &str = ".unpack.lock";
 
 /// The registry already has a toolchain file at this path and the pack
 /// would change it. Published toolchain versions are immutable (issue #5).
@@ -811,8 +818,9 @@ fn commit_toolchain(staging: &Path, root_registry: &Path, plan: ToolchainPlan) -
 ///
 /// 1. The pack is extracted and verified as a whole ([`stage_and_verify`]),
 ///    on the blocking pool so the async executor isn't blocked.
-/// 2. Under [`UNPACK_LOCK`] and, if the pack carries crates, the index
-///    publish lock ([`Index::lock_publish`], shared with publish and yank),
+/// 2. Under [`UNPACK_LOCK`] and [`UNPACK_LOCK_FILE`] and, if the pack
+///    carries crates, the index publish lock ([`Index::lock_publish`],
+///    shared with publish and yank; both also lock across processes),
 ///    every toolchain file and crate is planned before anything is written:
 ///    a conflicting toolchain file ([`AlreadyExistsConflict`]) or crate
 ///    version ([`crate::pack_crates::CrateConflict`]) rejects the pack, and
@@ -851,6 +859,8 @@ async fn unpack_task(packed_file: PathBuf, root: PathBuf, index: Option<Arc<Inde
     };
 
     let _unpack_guard = UNPACK_LOCK.lock().await;
+    let _unpack_file_lock =
+        file_lock::lock(&root.join(UNPACK_LOCK_FILE), "unpacking into the registry").await?;
     let crates_folder = root.join("crates");
     let index = match (index, staged.crates.is_empty()) {
         (_, true) => None,
@@ -868,7 +878,7 @@ async fn unpack_task(packed_file: PathBuf, root: PathBuf, index: Option<Arc<Inde
         }
     };
     let publish_guard = match &index {
-        Some(index) => Some(index.lock_publish().await),
+        Some(index) => Some(index.lock_publish().await?),
         None => None,
     };
     let index_root = index.as_ref().map(|i| i.root().to_path_buf());
@@ -2307,6 +2317,131 @@ mod tests {
             // And it can be retried.
             unpack(&pack, root.path()).await.unwrap();
             assert_eq!(indexed(root.path(), "serde").len(), 2);
+            assert!(index_is_clean(root.path()));
+        }
+
+        // ---- Cross-process locking (#72) ----
+
+        use crate::file_lock::test_support::hold_lock_in_child_process;
+        use crate::index::INDEX_LOCK_FILE;
+        use std::time::Duration;
+
+        /// How long a writer must stay blocked while another process
+        /// holds the lock.
+        const BLOCKED_FOR: Duration = Duration::from_millis(700);
+        const FINISH_WITHIN: Duration = Duration::from_secs(30);
+
+        fn index_lock(root: &Path) -> PathBuf {
+            root.join("index/.git").join(INDEX_LOCK_FILE)
+        }
+
+        /// A CLI unpack of crates waits while another process (e.g. a
+        /// server publishing) holds the index lock, and goes through once
+        /// it is released.
+        #[tokio::test]
+        async fn unpack_waits_for_index_lock_held_by_another_process() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            unpack(
+                &crate_pack(work.path(), "a", &[("serde", "1.0.0", "serde 1.0.0")]),
+                root.path(),
+            )
+            .await
+            .unwrap();
+
+            let holder = hold_lock_in_child_process(&index_lock(root.path()));
+            let pack = crate_pack(work.path(), "b", &[("serde", "1.1.0", "serde 1.1.0")]);
+            let task = {
+                let root = root.path().to_path_buf();
+                tokio::spawn(async move { unpack(&pack, &root).await })
+            };
+            tokio::time::sleep(BLOCKED_FOR).await;
+            assert!(
+                !task.is_finished(),
+                "unpack did not wait for the index lock"
+            );
+            assert_eq!(indexed(root.path(), "serde").len(), 1);
+
+            holder.release();
+            tokio::time::timeout(FINISH_WITHIN, task)
+                .await
+                .expect("unpack still blocked after the lock was released")
+                .unwrap()
+                .unwrap();
+            assert_eq!(indexed(root.path(), "serde").len(), 2);
+            assert!(index_is_clean(root.path()));
+        }
+
+        /// A toolchain-only unpack waits while another process holds the
+        /// registry's unpack lock (e.g. a server running
+        /// `/api/load-pack-file`).
+        #[tokio::test]
+        async fn unpack_waits_for_unpack_lock_held_by_another_process() {
+            let work = TempDir::new().unwrap();
+            let root = TempDir::new().unwrap();
+            let holder = hold_lock_in_child_process(&root.path().join(UNPACK_LOCK_FILE));
+            let pack = x86_pack(work.path());
+            let task = {
+                let root = root.path().to_path_buf();
+                tokio::spawn(async move { unpack(&pack, &root).await })
+            };
+            tokio::time::sleep(BLOCKED_FOR).await;
+            assert!(
+                !task.is_finished(),
+                "unpack did not wait for the unpack lock"
+            );
+            assert!(!root.path().join(X86).exists());
+
+            holder.release();
+            tokio::time::timeout(FINISH_WITHIN, task)
+                .await
+                .expect("unpack still blocked after the lock was released")
+                .unwrap()
+                .unwrap();
+            assert!(root.path().join(X86).is_file());
+        }
+
+        /// A server-side publish waits while another process (e.g. a CLI
+        /// unpack) holds the index lock. Yank and `/api/load-pack-file` go
+        /// through the same `Index::lock_publish`.
+        #[tokio::test]
+        async fn publish_waits_for_index_lock_held_by_another_process() {
+            let root = TempDir::new().unwrap();
+            let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let index = Arc::new(
+                Index::new(root.path().join("index"), &addr.into())
+                    .await
+                    .unwrap(),
+            );
+            let crates_folder = root.path().join("crates");
+
+            let holder = hold_lock_in_child_process(&index_lock(root.path()));
+            let task = {
+                let index = index.clone();
+                let crates_folder = crates_folder.clone();
+                tokio::spawn(async move {
+                    publish_crate(
+                        publish_body("locked", "1.0.0", b"locked"),
+                        index,
+                        &crates_folder,
+                    )
+                    .await
+                })
+            };
+            tokio::time::sleep(BLOCKED_FOR).await;
+            assert!(
+                !task.is_finished(),
+                "publish did not wait for the index lock"
+            );
+            assert!(!index_file(root.path(), "locked").exists());
+
+            holder.release();
+            tokio::time::timeout(FINISH_WITHIN, task)
+                .await
+                .expect("publish still blocked after the lock was released")
+                .unwrap()
+                .unwrap();
+            assert_eq!(indexed(root.path(), "locked").len(), 1);
             assert!(index_is_clean(root.path()));
         }
     }
