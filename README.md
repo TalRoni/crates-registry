@@ -333,12 +333,14 @@ Every push and pull request runs four CI jobs defined in
   formatting drift or new clippy warnings will fail this job.
 * `audit` — `cargo audit` against the dependency tree, failing on any
   advisory.
-* `compose-smoke` — builds the image and starts the `serving` service of
-  `docker-compose.yml` exactly as documented in [Docker Compose](#docker-compose),
-  then checks that it runs as UID 10001, answers `GET /index/config.json` on
-  host port 80 with the configured address, and exits cleanly on
-  `docker compose stop`, and that `packing` and `unpacking` start without
-  `CRATES_REGISTRY_SERVER_ADDR` set (`.github/workflows/compose-smoke.yml`). The release
+* `compose-smoke` — builds the final (runtime) stage of the image and starts
+  the `serving` service of `docker-compose.yml` exactly as documented in
+  [Docker Compose](#docker-compose), then checks that no container process
+  runs as UID 0 (the server runs as UID 10001), that host port 80 answers
+  `GET /index/config.json` with HTTP 200 and the configured address, and that
+  `docker compose stop` makes it exit 0 within the `stop_grace_period`, and
+  that `packing` and `unpacking` start without `CRATES_REGISTRY_SERVER_ADDR`
+  set (`.github/workflows/compose-smoke.yml`). The release
   workflow runs the same check and does not push an image if it fails.
 
 Run the first three checks locally before opening a PR:

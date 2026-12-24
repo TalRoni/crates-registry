@@ -19,9 +19,10 @@
 # CRATES_REGISTRY_IMAGE overrides the image (default: the published
 # talroni/crates-registry:latest from Docker Hub).
 # CI (.github/workflows/compose-smoke.yml) runs this file as documented and
-# checks that `serving` starts and answers on port 80 and that `packing` and
-# `unpacking` start without CRATES_REGISTRY_SERVER_ADDR; releases are blocked
-# on that check.
+# checks that `serving` starts and answers HTTP 200 on port 80, that no process
+# in it runs as UID 0, that `docker compose stop` makes it exit 0 within
+# stop_grace_period, and that `packing` and `unpacking` start without
+# CRATES_REGISTRY_SERVER_ADDR; releases are blocked on that check.
 services:
   packing:
     image: ${CRATES_REGISTRY_IMAGE:-talroni/crates-registry:latest}
