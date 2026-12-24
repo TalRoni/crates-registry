@@ -217,6 +217,30 @@ when using containers: the provided image already runs it under
 which is registered as a child subreaper so adding `docker run --init` is
 harmless; with another image, add `--init`.
 
+#### Connection limits
+Idle, dead or deliberately slow clients must not be able to hold connections
+until the server runs out of file descriptors:
+```bash
+$ crates-registry serve --root-registry /registry --max-connections 512
+```
+- `--max-connections` (default 512, at least 1; also settable through the
+  `REGISTRY_MAX_CONNECTIONS` environment variable): maximum number of
+  concurrently open client connections, plain HTTP and TLS alike (a TLS
+  connection counts from the start of its handshake). Connections beyond it
+  are closed right away without a response (cargo reports a network error and
+  retries it, see `net.retry`); they are accepted again once other
+  connections close. Keep it well below the process' open-file limit
+  (`ulimit -n`, often 1024), leaving room for the files and `git` processes
+  the server uses itself.
+- HTTP/2 connections are sent a keep-alive PING after 20 seconds without
+  traffic from the client and closed if it is not acknowledged within
+  another 20 seconds, so dead or silent peers don't hold a connection
+  forever. Each HTTP/2 connection may carry at most 100 concurrent requests
+  (streams), with request headers of up to 16 KiB.
+- HTTP/1.1 clients must send a complete request head within 30 seconds,
+  which also closes keep-alive connections that stay idle for 30 seconds
+  between requests. TLS handshakes must finish within 10 seconds.
+
 ## Configuring your environment
 Once you have a server set up and running, it's time to tell your rust components to use it.
 

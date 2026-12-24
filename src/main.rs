@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 
 use clap::Parser;
 use crates_registry::{
-    download_platform_list, pack, serve_with_git_limits_and_shutdown, shutdown_signal, unpack, Cli,
+    download_platform_list, pack, serve_with_limits_and_shutdown, shutdown_signal, unpack, Cli,
     Commands,
 };
 
@@ -56,16 +56,18 @@ async fn run() -> Result<()> {
             let tls = serve_args.tls_config()?;
             let public_url = serve_args.effective_public_url();
             let git_limits = serve_args.git_limits();
+            let connection_limits = serve_args.connection_limits();
             // Install the SIGTERM/SIGINT handlers before startup so a stop
             // request is never lost (#69).
             let shutdown = shutdown_signal()?;
-            serve_with_git_limits_and_shutdown(
+            serve_with_limits_and_shutdown(
                 &serve_args.root_registry,
                 serve_args.binding_addr,
                 public_url,
                 &token_file,
                 tls,
                 git_limits,
+                connection_limits,
                 shutdown,
                 Duration::from_secs(serve_args.shutdown_timeout),
             )

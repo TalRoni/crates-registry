@@ -18,7 +18,8 @@ use tokio::spawn;
 use tokio::task::JoinHandle;
 
 use crates_registry::{
-    load_or_generate_token, serve, serve_with_git_limits, unpack, GitBackendLimits, PublicUrl,
+    load_or_generate_token, serve, serve_with_git_limits, serve_with_limits_and_shutdown, unpack,
+    ConnectionLimits, GitBackendLimits, PublicUrl,
 };
 
 const REGISTRY: &str = "e2e-test-registry";
@@ -1437,4 +1438,278 @@ async fn cli_unpack_with_crates_then_serve_is_consumable_over_git() {
     });
     consume_packed_crate(&home, src_root, "cli-packed").await;
     assert!(index_is_clean(root.path()));
+}
+
+// ---- Issue #79: connection limits ----
+
+/// Serve a registry with the given connection limits. Returns the
+/// temp-dir guard (keep it alive) and the address.
+async fn serve_registry_with_limits(
+    limits: ConnectionLimits,
+) -> (JoinHandle<()>, tempfile::TempDir, SocketAddr) {
+    let root = tempdir().unwrap();
+    let path = root.path().to_owned();
+    let listener = get_listener_in_available_port().await;
+    let addr = listener.local_addr().unwrap();
+    let token_file = path.join("token.txt");
+    let handle = spawn(async move {
+        serve_with_limits_and_shutdown(
+            &path,
+            listener,
+            addr,
+            &token_file,
+            None,
+            GitBackendLimits::default(),
+            limits,
+            std::future::pending(),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+    });
+    // `/me` answering means the server is up (this connection is closed
+    // again when the client is dropped).
+    reqwest::get(format!("http://{addr}/me"))
+        .await
+        .expect("failed to fetch /me");
+    (handle, root, addr)
+}
+
+/// Send `GET /me` on an HTTP/1.1 keep-alive connection and return the
+/// response status line, or `None` if the server closed (or reset) the
+/// connection instead of answering. The response body is consumed so the
+/// connection can be reused.
+async fn http1_get_me(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    if stream
+        .write_all(b"GET /me HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    let mut response = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => n,
+        };
+        response.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&response);
+        let Some(head_end) = text.find("\r\n\r\n") else {
+            continue;
+        };
+        let content_length = text[..head_end]
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .expect("response without Content-Length");
+        if response.len() >= head_end + 4 + content_length {
+            return Some(text.lines().next().unwrap().to_string());
+        }
+    }
+}
+
+/// The connection cap is enforced (connections beyond it are closed
+/// without an answer) and a slot is released when a connection closes,
+/// while the open connections keep working.
+#[tokio::test]
+async fn connection_cap_is_enforced_and_released() {
+    use std::time::{Duration, Instant};
+
+    let (_handle, _root, addr) = serve_registry_with_limits(ConnectionLimits {
+        max_connections: 2,
+        ..ConnectionLimits::default()
+    })
+    .await;
+
+    // Wait for the slot of `serve_registry_with_limits`' probe connection
+    // to be released, then fill both slots.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut first = loop {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        if let Some(status) = http1_get_me(&mut stream).await {
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+            break stream;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "server never accepted a connection"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let mut second = loop {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        if let Some(status) = http1_get_me(&mut stream).await {
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+            break stream;
+        }
+        assert!(Instant::now() < deadline, "second slot was never released");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // Both slots are taken: a third connection is closed without answer.
+    for _ in 0..3 {
+        let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), http1_get_me(&mut third))
+            .await
+            .expect("over-cap connection was neither answered nor closed");
+        assert_eq!(status, None, "connection over the cap was served");
+    }
+
+    // The open connections are unaffected.
+    assert!(http1_get_me(&mut first)
+        .await
+        .unwrap()
+        .starts_with("HTTP/1.1 200"));
+    assert!(http1_get_me(&mut second)
+        .await
+        .unwrap()
+        .starts_with("HTTP/1.1 200"));
+
+    // Closing one releases its slot for a new connection.
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        if let Some(status) = http1_get_me(&mut stream).await {
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "slot not released after a connection closed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(http1_get_me(&mut second)
+        .await
+        .unwrap()
+        .starts_with("HTTP/1.1 200"));
+}
+
+/// An HTTP/2 peer that goes silent (never acknowledges the server's
+/// keep-alive PINGs) has its connection closed after the keep-alive
+/// timeout, instead of holding it forever.
+#[tokio::test]
+async fn unresponsive_h2_connection_is_closed_by_keep_alive() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    const PING: u8 = 0x6;
+    const ACK: u8 = 0x1;
+
+    let (_handle, _root, addr) = serve_registry_with_limits(ConnectionLimits {
+        http2_keep_alive_interval: Duration::from_secs(1),
+        http2_keep_alive_timeout: Duration::from_secs(1),
+        ..ConnectionLimits::default()
+    })
+    .await;
+
+    // h2c prior knowledge: client preface plus an empty SETTINGS frame,
+    // then silence. We keep reading (so the server can write) but never
+    // answer anything.
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    let start = Instant::now();
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    let closed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "silent HTTP/2 connection was not closed by the server"
+    );
+    // Closed by keep-alive, not by something else right away.
+    assert!(
+        start.elapsed() >= Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+
+    // The server sent a keep-alive PING (not an ACK of ours: we sent none).
+    let mut frames = &received[..];
+    let mut saw_ping = false;
+    while frames.len() >= 9 {
+        let len =
+            usize::from(frames[0]) << 16 | usize::from(frames[1]) << 8 | usize::from(frames[2]);
+        let (kind, flags) = (frames[3], frames[4]);
+        saw_ping |= kind == PING && flags & ACK == 0;
+        frames = &frames[(9 + len).min(frames.len())..];
+    }
+    assert!(saw_ping, "server sent no keep-alive PING: {received:?}");
+}
+
+/// Read one HTTP/2 frame: `(type, flags, payload)`, or `None` once the
+/// connection is closed.
+async fn read_h2_frame(stream: &mut tokio::net::TcpStream) -> Option<(u8, u8, Vec<u8>)> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut header = [0u8; 9];
+    stream.read_exact(&mut header).await.ok()?;
+    let len = usize::from(header[0]) << 16 | usize::from(header[1]) << 8 | usize::from(header[2]);
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.ok()?;
+    Some((header[3], header[4], payload))
+}
+
+/// An HTTP/2 peer that does acknowledge the keep-alive PINGs keeps its
+/// connection across many keep-alive intervals (normal clients are not
+/// affected).
+#[tokio::test]
+async fn responsive_h2_connection_survives_keep_alive() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt as _;
+
+    const PING: u8 = 0x6;
+    const ACK: u8 = 0x1;
+
+    let (_handle, _root, addr) = serve_registry_with_limits(ConnectionLimits {
+        http2_keep_alive_interval: Duration::from_millis(300),
+        http2_keep_alive_timeout: Duration::from_millis(300),
+        ..ConnectionLimits::default()
+    })
+    .await;
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut pings = 0;
+    loop {
+        let frame = match tokio::time::timeout_at(end.into(), read_h2_frame(&mut stream)).await {
+            Err(_) => break,
+            Ok(frame) => frame,
+        };
+        let (kind, flags, payload) =
+            frame.expect("server closed an HTTP/2 connection that answered its PINGs");
+        if kind == PING && flags & ACK == 0 {
+            pings += 1;
+            let mut ack = vec![0, 0, 8, PING, ACK, 0, 0, 0, 0];
+            ack.extend_from_slice(&payload);
+            stream.write_all(&ack).await.unwrap();
+        }
+    }
+    // Keep-alive was really exercised, several times.
+    assert!(pings >= 3, "only {pings} keep-alive PING(s) in 3s");
 }

@@ -24,6 +24,7 @@ use rustls_pki_types::PrivateKeyDer;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
@@ -239,7 +240,8 @@ pub async fn serve_with_shutdown(
 
 /// The general form of [`serve`]: explicit git index limits (see
 /// [`serve_with_git_limits`], #67) and graceful shutdown (see
-/// [`serve_with_shutdown`], #69). This is what the `serve` CLI command uses.
+/// [`serve_with_shutdown`], #69), with default connection limits (see
+/// [`serve_with_limits_and_shutdown`]).
 ///
 /// In-flight `/git/index` requests are drained like any other request: a
 /// clone/fetch that is still streaming keeps its connection open and is
@@ -258,9 +260,97 @@ pub async fn serve_with_git_limits_and_shutdown(
     shutdown: impl Future<Output = ()> + Send,
     shutdown_timeout: Duration,
 ) -> Result<()> {
+    serve_with_limits_and_shutdown(
+        root,
+        binding,
+        public_url,
+        token_file,
+        tls,
+        git_limits,
+        ConnectionLimits::default(),
+        shutdown,
+        shutdown_timeout,
+    )
+    .await
+}
+
+/// Limits on client connections (#79), protecting the server from idle,
+/// dead or slowloris-style connections piling up until it runs out of
+/// file descriptors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    /// Maximum number of concurrently open client connections (plain TCP
+    /// or TLS, including those still in their TLS handshake). Connections
+    /// accepted beyond it are closed right away, without blocking the
+    /// accept loop or shutdown (`serve --max-connections`).
+    pub max_connections: usize,
+    /// How often an HTTP/2 connection's peer is sent a PING once nothing
+    /// was received from it for that long.
+    pub http2_keep_alive_interval: Duration,
+    /// How long to wait for the PING acknowledgement before the HTTP/2
+    /// connection is considered dead and closed.
+    pub http2_keep_alive_timeout: Duration,
+    /// Maximum number of concurrent streams (requests) per HTTP/2
+    /// connection.
+    pub http2_max_concurrent_streams: u32,
+}
+
+impl ConnectionLimits {
+    /// Default for [`ConnectionLimits::max_connections`].
+    pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
+    /// Default for [`ConnectionLimits::http2_keep_alive_interval`].
+    pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+    /// Default for [`ConnectionLimits::http2_keep_alive_timeout`].
+    pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+    /// Default for [`ConnectionLimits::http2_max_concurrent_streams`].
+    pub const DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 100;
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: Self::DEFAULT_MAX_CONNECTIONS,
+            http2_keep_alive_interval: Self::DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL,
+            http2_keep_alive_timeout: Self::DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+            http2_max_concurrent_streams: Self::DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
+        }
+    }
+}
+
+/// The most general form of [`serve`]: like
+/// [`serve_with_git_limits_and_shutdown`], plus explicit client connection
+/// limits (connection cap, HTTP/2 keep-alive and stream limits, see
+/// [`ConnectionLimits`] and #79). This is what the `serve` CLI command
+/// uses.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_limits_and_shutdown(
+    root: &Path,
+    binding: impl Into<ServerBinding>,
+    public_url: impl Into<PublicUrl>,
+    token_file: &Path,
+    tls: Option<(PathBuf, PathBuf)>,
+    git_limits: GitBackendLimits,
+    connection_limits: ConnectionLimits,
+    shutdown: impl Future<Output = ()> + Send,
+    shutdown_timeout: Duration,
+) -> Result<()> {
     anyhow::ensure!(
         git_limits.max_concurrent > 0,
         "the git http-backend concurrency limit must be at least 1"
+    );
+    anyhow::ensure!(
+        (1..=Semaphore::MAX_PERMITS).contains(&connection_limits.max_connections),
+        "the connection limit must be between 1 and {}",
+        Semaphore::MAX_PERMITS
+    );
+    anyhow::ensure!(
+        !connection_limits.http2_keep_alive_interval.is_zero()
+            && !connection_limits.http2_keep_alive_timeout.is_zero(),
+        "the HTTP/2 keep-alive interval and timeout must not be zero"
+    );
+    anyhow::ensure!(
+        connection_limits.http2_max_concurrent_streams > 0,
+        "the HTTP/2 concurrent stream limit must be at least 1"
     );
     let public_url: PublicUrl = public_url.into();
     let token = Arc::new(load_or_generate_token(token_file).with_context(|| {
@@ -483,6 +573,7 @@ pub async fn serve_with_git_limits_and_shutdown(
         listener,
         warp::service(routes),
         tls,
+        connection_limits,
         shutdown,
         shutdown_timeout,
     )
@@ -528,6 +619,14 @@ pub fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
 /// How long a client may take to complete the TLS handshake before the
 /// connection is dropped, so stalled handshakes don't pile up.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum size of a request's header list on HTTP/2 connections (hyper's
+/// default, set explicitly so it doesn't silently change with upgrades).
+const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
+
+/// Minimum time between two "connection limit reached" warnings, so a
+/// flood of refused connections doesn't also flood the log.
+const CONNECTION_LIMIT_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The peer address of the connection a request arrived on.
 ///
@@ -575,12 +674,13 @@ fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig
 
 /// Accept connections on `listener` until `shutdown` completes, optionally
 /// terminating TLS, and serve each one (HTTP/1.1 or HTTP/2) with
-/// `service`. On shutdown, stop accepting, then drain the open connections
-/// gracefully for up to `shutdown_timeout`.
+/// `service`, within `limits`. On shutdown, stop accepting, then drain the
+/// open connections gracefully for up to `shutdown_timeout`.
 async fn run_server<S>(
     listener: TcpListener,
     service: S,
     tls: Option<TlsAcceptor>,
+    limits: ConnectionLimits,
     shutdown: impl Future<Output = ()>,
     shutdown_timeout: Duration,
 ) -> Result<()>
@@ -592,6 +692,10 @@ where
     S::Future: Send + 'static,
 {
     let graceful = GracefulShutdown::new();
+    // One permit per open connection (#79), held by the connection's task
+    // until the connection is closed.
+    let connections = Arc::new(Semaphore::new(limits.max_connections));
+    let mut last_limit_warning: Option<tokio::time::Instant> = None;
     tokio::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
@@ -627,6 +731,33 @@ where
                 }
             }
         };
+        // Over the cap: close the new connection right away instead of
+        // waiting for a slot, so neither the accept loop nor shutdown is
+        // blocked and the refused connection holds no file descriptor.
+        let permit = match connections.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                drop(stream);
+                let now = tokio::time::Instant::now();
+                let warn_now = match last_limit_warning {
+                    Some(last) => now.duration_since(last) >= CONNECTION_LIMIT_WARN_INTERVAL,
+                    None => true,
+                };
+                if warn_now {
+                    last_limit_warning = Some(now);
+                    warn!(
+                        "connection limit of {} reached; refusing new connections (e.g. from {})",
+                        limits.max_connections, remote
+                    );
+                } else {
+                    tracing::debug!(
+                        "connection limit reached; refused connection from {}",
+                        remote
+                    );
+                }
+                continue;
+            }
+        };
         let service = service.clone();
         let tls = tls.clone();
         // Subscribe before spawning: the shutdown drain then also waits for
@@ -635,6 +766,7 @@ where
         // as it has no request in flight.
         let watcher = graceful.watcher();
         tokio::spawn(async move {
+            let _permit = permit;
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(RemoteAddr(remote));
                 service.clone().call(request)
@@ -643,6 +775,17 @@ where
             // Give hyper a timer so its default HTTP/1 header read timeout
             // (30s) is actually enforced against slow clients.
             builder.http1().timer(TokioTimer::new());
+            // HTTP/2 needs a timer too, otherwise its keep-alive can't run
+            // (#79): a peer that doesn't acknowledge a PING within the
+            // timeout (dead, or deliberately silent) gets its connection
+            // closed instead of holding it forever.
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .keep_alive_interval(limits.http2_keep_alive_interval)
+                .keep_alive_timeout(limits.http2_keep_alive_timeout)
+                .max_concurrent_streams(limits.http2_max_concurrent_streams)
+                .max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE);
             let result = match tls {
                 Some(tls) => {
                     let stream = match timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await {
@@ -956,6 +1099,7 @@ mod tests {
             listener,
             warp::service(route),
             None,
+            ConnectionLimits::default(),
             async {
                 let _ = rx.await;
             },

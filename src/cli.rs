@@ -4,6 +4,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::git_backend::GitBackendLimits;
 use crate::public_url::PublicUrl;
+use crate::serve::ConnectionLimits;
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -141,6 +142,11 @@ pub struct ServeArgs {
     /// `stop_grace_period`, Kubernetes `terminationGracePeriodSeconds`).
     #[arg(long, value_name = "SECS", default_value_t = 30)]
     pub shutdown_timeout: u64,
+    /// Maximum number of concurrently open client connections (HTTP/1.1,
+    /// HTTP/2 and TLS alike). Connections beyond it are closed right away;
+    /// they are accepted again once open connections close.
+    #[arg(long, env = "REGISTRY_MAX_CONNECTIONS", default_value_t = ConnectionLimits::DEFAULT_MAX_CONNECTIONS, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    pub max_connections: usize,
 }
 
 impl ServeArgs {
@@ -167,6 +173,14 @@ impl ServeArgs {
             max_concurrent: self.git_max_concurrent,
             max_body_bytes: self.git_max_body_size,
             timeout: Duration::from_secs(self.git_timeout),
+        }
+    }
+
+    /// The client connection limits (#79).
+    pub fn connection_limits(&self) -> ConnectionLimits {
+        ConnectionLimits {
+            max_connections: self.max_connections,
+            ..ConnectionLimits::default()
         }
     }
 
@@ -201,6 +215,7 @@ mod tests {
             git_max_body_size: GitBackendLimits::DEFAULT_MAX_BODY_BYTES,
             git_timeout: GitBackendLimits::DEFAULT_TIMEOUT.as_secs(),
             shutdown_timeout: 30,
+            max_connections: ConnectionLimits::DEFAULT_MAX_CONNECTIONS,
         }
     }
 
@@ -381,5 +396,30 @@ mod tests {
         );
         assert!(serve(&["--git-max-concurrent", "0"]).is_err());
         assert!(serve(&["--git-timeout", "0"]).is_err());
+    }
+
+    #[test]
+    fn cli_max_connections() {
+        let serve = |extra: &[&str]| {
+            let mut args = vec!["crates-registry", "serve", "--root-registry", "/tmp/r"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args).map(|cli| match cli.command {
+                Commands::Serve(a) => a.connection_limits(),
+                _ => panic!("expected serve"),
+            })
+        };
+
+        // Only meaningful if the env var isn't set in the test environment.
+        if std::env::var_os("REGISTRY_MAX_CONNECTIONS").is_none() {
+            assert_eq!(serve(&[]).unwrap(), ConnectionLimits::default());
+        }
+        assert_eq!(
+            serve(&["--max-connections", "8"]).unwrap(),
+            ConnectionLimits {
+                max_connections: 8,
+                ..ConnectionLimits::default()
+            }
+        );
+        assert!(serve(&["--max-connections", "0"]).is_err());
     }
 }
