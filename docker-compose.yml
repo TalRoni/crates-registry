@@ -8,16 +8,26 @@ version: '3.8'
 # chown it as above, or copy its contents into the new volume.
 # The server listens on the unprivileged port 8080 inside the container;
 # the host side of `ports:` can still be 80.
+#
+# Usage (see README "Docker Compose"):
+#   CRATES_REGISTRY_SERVER_ADDR=<server-ip>:80 docker compose up -d serving
+# CRATES_REGISTRY_SERVER_ADDR is the ip:port clients use to reach the server
+# (`serve -s`); its port must be the host side of `ports:`.
+# CRATES_REGISTRY_IMAGE overrides the image (default: the published
+# talroni/crates-registry:latest from Docker Hub).
+# CI (.github/workflows/compose-smoke.yml) runs this file as documented and
+# checks that `serving` starts and answers on port 80; releases are blocked
+# on that check.
 services:
   packing:
-    image: crates-registry:latest
+    image: ${CRATES_REGISTRY_IMAGE:-talroni/crates-registry:latest}
     volumes:
       - /path/to/folder:/folder
     environment:
       - RUST_LOG=info
     command: "pack --rust-versions 1.68.0 --platforms x86_64-unknown-linux-gnu --pack-file /folder/packed_file.tar"
   unpacking:
-    image: crates-registry:latest
+    image: ${CRATES_REGISTRY_IMAGE:-talroni/crates-registry:latest}
     volumes:
       - /path/to/folder:/folder
       - registry:/registry
@@ -25,7 +35,7 @@ services:
       - RUST_LOG=info
     command: "unpack --packed-file /folder/packed_file.tar --root-registry /registry"
   serving:
-    image: crates-registry:latest
+    image: ${CRATES_REGISTRY_IMAGE:-talroni/crates-registry:latest}
     volumes:
       - registry:/registry
     environment:
@@ -36,7 +46,7 @@ services:
     # accepting connections and lets in-flight requests finish for up to
     # --shutdown-timeout (default 30s); give it a bit more than that.
     stop_grace_period: 40s
-    command: "serve --root-registry /registry -b 0.0.0.0:8080 -s <server-ip>:80"
+    command: "serve --root-registry /registry -b 0.0.0.0:8080 -s ${CRATES_REGISTRY_SERVER_ADDR:?set CRATES_REGISTRY_SERVER_ADDR to <server-ip>:80}"
 
 volumes:
   # A named volume is created owned by the image's `registry` user. To use

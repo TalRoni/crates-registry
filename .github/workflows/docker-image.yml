@@ -74,3 +74,6 @@ jobs:
 
       - name: cargo audit
         run: cargo audit
+
+  compose-smoke:
+    uses: ./.github/workflows/compose-smoke.yml
