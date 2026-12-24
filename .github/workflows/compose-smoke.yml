@@ -1,8 +1,11 @@
 name: Compose smoke test
 
 # Runs the documented docker-compose setup (README "Docker Compose") against
-# an image built from this commit and checks that the server starts, runs as
-# the unprivileged `registry` user and answers on the documented host port.
+# the final stage of the Dockerfile, built from this commit, and checks that
+# the server starts, that no process in the container runs as UID 0 (serve
+# runs as the unprivileged `registry` user, UID 10001), that the documented
+# host port answers HTTP 200, and that `docker compose stop` makes it exit 0
+# before the compose stop_grace_period runs out (#71).
 # Called by CI (docker-image.yml) and, release-blocking, by the release
 # workflow (docker-publish.yml) before it pushes an image.
 on:
@@ -28,7 +31,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Build image
+      # No --target: this is the final (runtime) stage, the image a release
+      # pushes, not the rust-builder stage `build-and-test` uses.
+      - name: Build image (final stage)
         run: docker build -t "$IMAGE" .
 
       - name: packing/unpacking work without CRATES_REGISTRY_SERVER_ADDR
@@ -53,7 +58,13 @@ jobs:
       - name: Wait for the server on host port 80
         run: |
           for i in $(seq 1 60); do
-            if curl -fsS -o config.json http://127.0.0.1:80/index/config.json; then
+            # 000: nothing is listening yet. Any other status than 200
+            # (including a redirect, which `curl -f` would accept) fails.
+            status=$(curl -sS -o config.json -w '%{http_code}' http://127.0.0.1:80/index/config.json || true)
+            if [ "$status" != 000 ]; then
+              echo "HTTP status: $status"
+              test "$status" = 200 \
+                || { cat config.json; echo; echo "expected HTTP 200 from /index/config.json"; exit 1; }
               cat config.json; echo
               grep -q '"dl": *"http://127.0.0.1:80/' config.json \
                 || { echo "config.json does not advertise CRATES_REGISTRY_SERVER_ADDR"; exit 1; }
@@ -75,15 +86,31 @@ jobs:
           echo "serve UID(s): $uids"
           test "$uids" = 10001 \
             || { echo "crates-registry serve is not running (only) as UID 10001"; exit 1; }
-          docker compose exec -T serving sh -c 'id -u; test -w /registry/index'
+          # No process in the container, tini included, may run as root.
+          root=$(docker top "$cid" -o pid,uid,args | awk 'NR > 1 && $2 == 0')
+          test -z "$root" || { echo "processes running as UID 0:"; echo "$root"; exit 1; }
+          docker compose exec -T serving sh -c 'id -u; test "$(id -u)" != 0; test -w /registry/index'
 
-      - name: Stop gracefully
+      - name: Stop gracefully within the grace period
         run: |
           cid=$(docker compose ps -q serving)
+          # The documented stop_grace_period (e.g. "40s"): after it Docker
+          # sends SIGKILL, so the server must exit 0 before it runs out.
+          grace=$(docker compose config --format json | jq -r '.services.serving.stop_grace_period')
+          echo "stop_grace_period: $grace"
+          [[ "$grace" =~ ^([0-9]+)s$ ]] \
+            || { echo "unexpected stop_grace_period format: $grace"; exit 1; }
+          grace_s=${BASH_REMATCH[1]}
+          start=$(date +%s%N)
           docker compose stop serving
+          elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
           code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
-          echo "exit code: $code"
-          test "$code" = 0
+          oom=$(docker inspect -f '{{.State.OOMKilled}}' "$cid")
+          echo "exit code: $code, OOM-killed: $oom, stopped after ${elapsed_ms}ms (grace ${grace_s}s)"
+          test "$code" = 0 || { echo "server did not exit 0 on SIGTERM"; exit 1; }
+          test "$oom" = false
+          test "$elapsed_ms" -lt $(( grace_s * 1000 )) \
+            || { echo "server did not stop within the grace period"; exit 1; }
 
       - name: Compose logs
         if: always()
