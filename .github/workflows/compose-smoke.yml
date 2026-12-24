@@ -1,0 +1,94 @@
+name: Compose smoke test
+
+# Runs the documented docker-compose setup (README "Docker Compose") against
+# an image built from this commit and checks that the server starts, runs as
+# the unprivileged `registry` user and answers on the documented host port.
+# Called by CI (docker-image.yml) and, release-blocking, by the release
+# workflow (docker-publish.yml) before it pushes an image.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+# Read-only: the release workflow calls this while Docker Hub secrets are in
+# scope; nothing here needs write access or secrets.
+permissions:
+  contents: read
+
+jobs:
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Exactly the documented invocation; the image is the documented default
+      # tag, built locally from this commit so nothing is pulled from Docker Hub.
+      CRATES_REGISTRY_SERVER_ADDR: 127.0.0.1:80
+      IMAGE: talroni/crates-registry:latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t "$IMAGE" .
+
+      - name: packing/unpacking work without CRATES_REGISTRY_SERVER_ADDR
+        run: |
+          # Compose interpolates the whole file for every command, so a
+          # requirement on the variable must not leak into the other services.
+          env -u CRATES_REGISTRY_SERVER_ADDR docker compose config -q
+          env -u CRATES_REGISTRY_SERVER_ADDR docker compose run --rm --entrypoint true unpacking
+          env -u CRATES_REGISTRY_SERVER_ADDR docker compose run --rm --entrypoint true packing
+
+      - name: serving without CRATES_REGISTRY_SERVER_ADDR fails clearly
+        run: |
+          if out=$(env -u CRATES_REGISTRY_SERVER_ADDR docker compose run --rm serving 2>&1); then
+            echo "$out"; echo "serving started without CRATES_REGISTRY_SERVER_ADDR"; exit 1
+          fi
+          echo "$out"
+          echo "$out" | grep -q "CRATES_REGISTRY_SERVER_ADDR-not-set"
+
+      - name: Start the documented compose service
+        run: docker compose up -d serving
+
+      - name: Wait for the server on host port 80
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS -o config.json http://127.0.0.1:80/index/config.json; then
+              cat config.json; echo
+              grep -q '"dl": *"http://127.0.0.1:80/' config.json \
+                || { echo "config.json does not advertise CRATES_REGISTRY_SERVER_ADDR"; exit 1; }
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "server did not answer on http://127.0.0.1:80 within 120s"
+          exit 1
+
+      - name: Check the container runs as UID/GID 10001
+        run: |
+          cid=$(docker compose ps -q serving)
+          test -n "$cid"
+          # `docker top` needs the pid column.
+          docker top "$cid" -o pid,uid,gid,args
+          # Only the server process itself (not tini, PID 1): exactly one, as 10001.
+          uids=$(docker top "$cid" -o pid,uid,args | awk '$3 == "/usr/local/bin/crates-registry" && $4 == "serve" {print $2}')
+          echo "serve UID(s): $uids"
+          test "$uids" = 10001 \
+            || { echo "crates-registry serve is not running (only) as UID 10001"; exit 1; }
+          docker compose exec -T serving sh -c 'id -u; test -w /registry/index'
+
+      - name: Stop gracefully
+        run: |
+          cid=$(docker compose ps -q serving)
+          docker compose stop serving
+          code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
+          echo "exit code: $code"
+          test "$code" = 0
+
+      - name: Compose logs
+        if: always()
+        run: docker compose logs --no-color serving || true
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v || true

@@ -13,8 +13,15 @@ const README: &str = include_str!("../README.md");
 const COMPOSE: &str = include_str!("../docker-compose.yml");
 
 /// Placeholders used in the docs, replaced by a concrete value that parses.
-const PLACEHOLDERS: &[(&str, &str)] =
-    &[("<server ip>", "192.0.2.10"), ("<server-ip>", "192.0.2.10")];
+/// The compose interpolation of `CRATES_REGISTRY_SERVER_ADDR` comes first.
+const PLACEHOLDERS: &[(&str, &str)] = &[
+    (
+        "${CRATES_REGISTRY_SERVER_ADDR:-CRATES_REGISTRY_SERVER_ADDR-not-set}",
+        "192.0.2.10:80",
+    ),
+    ("<server ip>", "192.0.2.10"),
+    ("<server-ip>", "192.0.2.10"),
+];
 
 /// A documented command line.
 struct DocCommand {

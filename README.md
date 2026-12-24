@@ -16,10 +16,15 @@ $ cargo install crates-registry
 ```
 Also available in docker (recommended for serving use):
 ```bash
-$ docker run -d --name crates-registry --stop-timeout 40 -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:8080 crates-registry:latest serve -b 0.0.0.0:8080 -s <server ip>:80 --root-registry /registry
+$ docker run -d --name crates-registry --stop-timeout 40 -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:8080 talroni/crates-registry:latest serve -b 0.0.0.0:8080 -s <server ip>:80 --root-registry /registry
 ```
 (See [Serving](#serving) for what `-b` and `-s` do and how to adjust them, and
 [Running in Docker](#running-in-docker-non-root) for volume ownership.)
+The image is published on Docker Hub as
+[`talroni/crates-registry`](https://hub.docker.com/r/talroni/crates-registry) (there is no
+image called plain `crates-registry`, so `docker pull crates-registry` fails). `latest` is
+updated by every release. To run the current `main` instead, build it yourself:
+`docker build -t talroni/crates-registry:latest .`
 
 ## Usage
 There are several possible uses:
@@ -88,13 +93,31 @@ logged and only writes within one process are serialized, so don't run `unpack` 
 The Crates Registry provides an HTTP server that can handle serving the crates and rustup installations fast and at scale.
 serving example:
 ```bash
-$ docker run -d --name crates-registry --stop-timeout 40 -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:8080 crates-registry:latest serve -b 0.0.0.0:8080 -s <server ip>:80 --root-registry /registry
+$ docker run -d --name crates-registry --stop-timeout 40 -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:8080 talroni/crates-registry:latest serve -b 0.0.0.0:8080 -s <server ip>:80 --root-registry /registry
 ```
 (Modify /path/to/mirror-folder, the port and `<server ip>` as needed.) `-b`/`--binding-addr` is the address the
 server listens on inside the container (default `0.0.0.0:5000`), so it must match the container side of `-p`.
 `-s`/`--server-addr` is the `ip:port` clients use to reach the server (so its port is the host side of `-p`);
 it is advertised to cargo unless `--public-url` is given (see [Public URL](#public-url-dns-name--reverse-proxy)).
 Run `crates-registry serve --help` for all available options.
+
+#### Docker Compose
+`docker-compose.yml` has three services: `packing`, `unpacking` and `serving`. Set
+`CRATES_REGISTRY_SERVER_ADDR` to the `ip:port` clients use (the port is the host side of
+`ports:`, 80 by default) and start the server:
+```bash
+$ CRATES_REGISTRY_SERVER_ADDR=<server ip>:80 docker compose up -d serving
+$ curl http://<server ip>/index/config.json   # answers once the server is up
+```
+`serving` runs `serve --root-registry /registry -b 0.0.0.0:8080 -s $CRATES_REGISTRY_SERVER_ADDR`
+with the registry in the named volume `registry` and publishes container port 8080 as host
+port 80. `packing` and `unpacking` use the host folder `/path/to/folder` (edit it, and chown it
+to 10001:10001 as described below) for the pack file, e.g.
+`docker compose run --rm unpacking`. Only `serving` needs `CRATES_REGISTRY_SERVER_ADDR`
+(without it, it exits with `invalid value 'CRATES_REGISTRY_SERVER_ADDR-not-set'`); `packing`
+and `unpacking` run without it. `CRATES_REGISTRY_IMAGE` selects another image, e.g. one
+you built locally. CI runs this compose file as documented and checks that `serving` answers
+on port 80 (see [Contributing / CI](#contributing--ci)).
 
 #### Running in Docker (non-root)
 The image runs `crates-registry` as the unprivileged user `registry` with the fixed
@@ -116,7 +139,7 @@ commits is configured). Because of that:
   root, and `serve` fails on startup with a permission/ownership error (e.g. from git or
   when writing `token.txt`). Fix the ownership
   once with `sudo chown -R 10001:10001 /path/to/mirror-folder` (for a named volume:
-  `docker run --rm -u 0 -v registry-data:/registry --entrypoint chown crates-registry:latest -R 10001:10001 /registry`).
+  `docker run --rm -u 0 -v registry-data:/registry --entrypoint chown talroni/crates-registry:latest -R 10001:10001 /registry`).
   Running the container as root again (`--user 0`) also works but is not recommended.
 * **Other UIDs:** to match an existing host user instead, build with
   `docker build --build-arg REGISTRY_UID=<uid> --build-arg REGISTRY_GID=<gid> .`
@@ -274,21 +297,27 @@ succeeds. An unknown crate or version gets a `404` with a cargo-format error bod
 lockfiles keep working, but cargo won't pick them for new resolutions.
 
 ## Releasing / CD
-Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which builds the Docker image and publishes it to Docker Hub tagged with both the version (without the leading `v`) and `latest`.
+Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which first runs the `compose-smoke` check (see [Contributing / CI](#contributing--ci)) and, only if it passes, builds the Docker image and publishes it to Docker Hub as `talroni/crates-registry`, tagged with both the version (without the leading `v`) and `latest`.
 
 ## Contributing / CI
 
-Every push and pull request runs three CI jobs defined in
+Every push and pull request runs four CI jobs defined in
 `.github/workflows/docker-image.yml`:
 * `build-and-test` — builds the Docker image and runs `cargo test` inside it.
 * `lint` — `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --all-features -- -D warnings`. A PR with
   formatting drift or new clippy warnings will fail this job.
-* `audit` — `cargo audit` against the dependency tree, failing on any new
-  RUSTSEC advisory (a short, commented ignore-list of currently-accepted,
-  tracked exceptions lives in that job's step).
+* `audit` — `cargo audit` against the dependency tree, failing on any
+  advisory.
+* `compose-smoke` — builds the image and starts the `serving` service of
+  `docker-compose.yml` exactly as documented in [Docker Compose](#docker-compose),
+  then checks that it runs as UID 10001, answers `GET /index/config.json` on
+  host port 80 with the configured address, and exits cleanly on
+  `docker compose stop`, and that `packing` and `unpacking` start without
+  `CRATES_REGISTRY_SERVER_ADDR` set (`.github/workflows/compose-smoke.yml`). The release
+  workflow runs the same check and does not push an image if it fails.
 
-Run the same three checks locally before opening a PR:
+Run the first three checks locally before opening a PR:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings

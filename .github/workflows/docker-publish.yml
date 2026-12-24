@@ -5,7 +5,13 @@ on:
     tags: [ "v*.*.*" ]
 
 jobs:
+  # Release-blocking: the documented compose setup must start and answer on
+  # the documented port before an image is pushed (#12).
+  compose-smoke:
+    uses: ./.github/workflows/compose-smoke.yml
+
   build-and-push:
+    needs: compose-smoke
     runs-on: ubuntu-latest
 
     steps:
