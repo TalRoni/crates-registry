@@ -47,8 +47,9 @@ jobs:
         run: |
           cid=$(docker compose ps -q serving)
           test -n "$cid"
-          docker top "$cid" -o uid,gid,args
-          docker top "$cid" -o uid,args | grep '[c]rates-registry serve' | awk '{print $1}' | grep -qx 10001 \
+          # `docker top` needs the pid column.
+          docker top "$cid" -o pid,uid,gid,args
+          docker top "$cid" -o pid,uid,args | grep '[c]rates-registry serve' | awk '{print $2}' | grep -qx 10001 \
             || { echo "crates-registry serve is not running as UID 10001"; exit 1; }
           docker compose exec -T serving sh -c 'id -u; test -w /registry/index'
 
