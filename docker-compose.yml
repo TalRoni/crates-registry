@@ -1,4 +1,3 @@
-version: '3.8'
 # The image runs as the unprivileged user `registry` (UID/GID 10001), so
 # bind-mounted host folders must be writable by it:
 #   sudo chown -R 10001:10001 /path/to/folder

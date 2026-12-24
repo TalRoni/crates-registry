@@ -8,7 +8,9 @@ RUN yarn install
 RUN yarn build
 
 
-FROM rust:bullseye AS rust-builder
+# Same Debian release as the runtime stage: a bullseye-built binary links
+# libssl.so.1.1, which bookworm doesn't ship, so the image failed to start (#12).
+FROM rust:bookworm AS rust-builder
 
 # For caching purposes
 RUN cargo install cargo-update
@@ -31,7 +33,7 @@ ARG REGISTRY_GID=10001
 # shuts down gracefully) and reaps orphaned `git` helper processes (e.g.
 # descendants of killed `git http-backend` processes, #67).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git tini ca-certificates \
+    && apt-get install -y --no-install-recommends git tini ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system --gid ${REGISTRY_GID} registry \
     && useradd --system --uid ${REGISTRY_UID} --gid registry \
