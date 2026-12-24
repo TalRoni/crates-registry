@@ -113,7 +113,9 @@ $ curl http://<server ip>/index/config.json   # answers once the server is up
 with the registry in the named volume `registry` and publishes container port 8080 as host
 port 80. `packing` and `unpacking` use the host folder `/path/to/folder` (edit it, and chown it
 to 10001:10001 as described below) for the pack file, e.g.
-`docker compose run --rm unpacking`. `CRATES_REGISTRY_IMAGE` selects another image, e.g. one
+`docker compose run --rm unpacking`. Only `serving` needs `CRATES_REGISTRY_SERVER_ADDR`
+(without it, it exits with `invalid value 'CRATES_REGISTRY_SERVER_ADDR-not-set'`); `packing`
+and `unpacking` run without it. `CRATES_REGISTRY_IMAGE` selects another image, e.g. one
 you built locally. CI runs this compose file as documented and checks that `serving` answers
 on port 80 (see [Contributing / CI](#contributing--ci)).
 
@@ -311,7 +313,8 @@ Every push and pull request runs four CI jobs defined in
   `docker-compose.yml` exactly as documented in [Docker Compose](#docker-compose),
   then checks that it runs as UID 10001, answers `GET /index/config.json` on
   host port 80 with the configured address, and exits cleanly on
-  `docker compose stop` (`.github/workflows/compose-smoke.yml`). The release
+  `docker compose stop`, and that `packing` and `unpacking` start without
+  `CRATES_REGISTRY_SERVER_ADDR` set (`.github/workflows/compose-smoke.yml`). The release
   workflow runs the same check and does not push an image if it fails.
 
 Run the first three checks locally before opening a PR:

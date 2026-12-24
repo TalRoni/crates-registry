@@ -13,11 +13,10 @@ const README: &str = include_str!("../README.md");
 const COMPOSE: &str = include_str!("../docker-compose.yml");
 
 /// Placeholders used in the docs, replaced by a concrete value that parses.
-/// The compose interpolation of `CRATES_REGISTRY_SERVER_ADDR` comes first:
-/// its error message contains spaces and a placeholder itself.
+/// The compose interpolation of `CRATES_REGISTRY_SERVER_ADDR` comes first.
 const PLACEHOLDERS: &[(&str, &str)] = &[
     (
-        "${CRATES_REGISTRY_SERVER_ADDR:?set CRATES_REGISTRY_SERVER_ADDR to <server-ip>:80}",
+        "${CRATES_REGISTRY_SERVER_ADDR:-CRATES_REGISTRY_SERVER_ADDR-not-set}",
         "192.0.2.10:80",
     ),
     ("<server ip>", "192.0.2.10"),

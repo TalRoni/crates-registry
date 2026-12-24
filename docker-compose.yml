@@ -11,11 +11,16 @@
 # Usage (see README "Docker Compose"):
 #   CRATES_REGISTRY_SERVER_ADDR=<server-ip>:80 docker compose up -d serving
 # CRATES_REGISTRY_SERVER_ADDR is the ip:port clients use to reach the server
-# (`serve -s`); its port must be the host side of `ports:`.
+# (`serve -s`); its port must be the host side of `ports:`. Only `serving`
+# uses it: without it, `serving` exits with "invalid value
+# 'CRATES_REGISTRY_SERVER_ADDR-not-set' for '--server-addr'", while
+# `docker compose run --rm packing`/`unpacking` work without it. (A
+# `${VAR:?}` check would not do: compose checks it for every service.)
 # CRATES_REGISTRY_IMAGE overrides the image (default: the published
 # talroni/crates-registry:latest from Docker Hub).
 # CI (.github/workflows/compose-smoke.yml) runs this file as documented and
-# checks that `serving` starts and answers on port 80; releases are blocked
+# checks that `serving` starts and answers on port 80 and that `packing` and
+# `unpacking` start without CRATES_REGISTRY_SERVER_ADDR; releases are blocked
 # on that check.
 services:
   packing:
@@ -45,7 +50,7 @@ services:
     # accepting connections and lets in-flight requests finish for up to
     # --shutdown-timeout (default 30s); give it a bit more than that.
     stop_grace_period: 40s
-    command: "serve --root-registry /registry -b 0.0.0.0:8080 -s ${CRATES_REGISTRY_SERVER_ADDR:?set CRATES_REGISTRY_SERVER_ADDR to <server-ip>:80}"
+    command: "serve --root-registry /registry -b 0.0.0.0:8080 -s ${CRATES_REGISTRY_SERVER_ADDR:-CRATES_REGISTRY_SERVER_ADDR-not-set}"
 
 volumes:
   # A named volume is created owned by the image's `registry` user. To use

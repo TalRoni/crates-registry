@@ -9,6 +9,11 @@ on:
   workflow_call:
   workflow_dispatch:
 
+# Read-only: the release workflow calls this while Docker Hub secrets are in
+# scope; nothing here needs write access or secrets.
+permissions:
+  contents: read
+
 jobs:
   compose-smoke:
     runs-on: ubuntu-latest
@@ -25,6 +30,22 @@ jobs:
 
       - name: Build image
         run: docker build -t "$IMAGE" .
+
+      - name: packing/unpacking work without CRATES_REGISTRY_SERVER_ADDR
+        run: |
+          # Compose interpolates the whole file for every command, so a
+          # requirement on the variable must not leak into the other services.
+          env -u CRATES_REGISTRY_SERVER_ADDR docker compose config -q
+          env -u CRATES_REGISTRY_SERVER_ADDR docker compose run --rm --entrypoint true unpacking
+          env -u CRATES_REGISTRY_SERVER_ADDR docker compose run --rm --entrypoint true packing
+
+      - name: serving without CRATES_REGISTRY_SERVER_ADDR fails clearly
+        run: |
+          if out=$(env -u CRATES_REGISTRY_SERVER_ADDR docker compose run --rm serving 2>&1); then
+            echo "$out"; echo "serving started without CRATES_REGISTRY_SERVER_ADDR"; exit 1
+          fi
+          echo "$out"
+          echo "$out" | grep -q "CRATES_REGISTRY_SERVER_ADDR-not-set"
 
       - name: Start the documented compose service
         run: docker compose up -d serving
@@ -49,8 +70,11 @@ jobs:
           test -n "$cid"
           # `docker top` needs the pid column.
           docker top "$cid" -o pid,uid,gid,args
-          docker top "$cid" -o pid,uid,args | grep '[c]rates-registry serve' | awk '{print $2}' | grep -qx 10001 \
-            || { echo "crates-registry serve is not running as UID 10001"; exit 1; }
+          # Only the server process itself (not tini, PID 1): exactly one, as 10001.
+          uids=$(docker top "$cid" -o pid,uid,args | awk '$3 == "/usr/local/bin/crates-registry" && $4 == "serve" {print $2}')
+          echo "serve UID(s): $uids"
+          test "$uids" = 10001 \
+            || { echo "crates-registry serve is not running (only) as UID 10001"; exit 1; }
           docker compose exec -T serving sh -c 'id -u; test -w /registry/index'
 
       - name: Stop gracefully
