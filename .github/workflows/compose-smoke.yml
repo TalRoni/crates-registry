@@ -60,7 +60,7 @@ jobs:
           for i in $(seq 1 60); do
             # 000: nothing is listening yet. Any other status than 200
             # (including a redirect, which `curl -f` would accept) fails.
-            status=$(curl -sS -o config.json -w '%{http_code}' http://127.0.0.1:80/index/config.json || true)
+            status=$(curl -sS --connect-timeout 2 --max-time 5 -o config.json -w '%{http_code}' http://127.0.0.1:80/index/config.json || true)
             if [ "$status" != 000 ]; then
               echo "HTTP status: $status"
               test "$status" = 200 \
@@ -77,6 +77,7 @@ jobs:
 
       - name: Check the container runs as UID/GID 10001
         run: |
+          set -o pipefail
           cid=$(docker compose ps -q serving)
           test -n "$cid"
           # `docker top` needs the pid column.
@@ -89,7 +90,7 @@ jobs:
           # No process in the container, tini included, may run as root.
           root=$(docker top "$cid" -o pid,uid,args | awk 'NR > 1 && $2 == 0')
           test -z "$root" || { echo "processes running as UID 0:"; echo "$root"; exit 1; }
-          docker compose exec -T serving sh -c 'id -u; test "$(id -u)" != 0; test -w /registry/index'
+          docker compose exec -T serving sh -c 'set -e; u=$(id -u); echo "$u"; test "$u" != 0; test -w /registry/index'
 
       - name: Stop gracefully within the grace period
         run: |
@@ -98,6 +99,8 @@ jobs:
           # sends SIGKILL, so the server must exit 0 before it runs out.
           grace=$(docker compose config --format json | jq -r '.services.serving.stop_grace_period')
           echo "stop_grace_period: $grace"
+          # Expects whole seconds (e.g. "40s"); other formats such as "1m0s"
+          # fail closed below.
           [[ "$grace" =~ ^([0-9]+)s$ ]] \
             || { echo "unexpected stop_grace_period format: $grace"; exit 1; }
           grace_s=${BASH_REMATCH[1]}
@@ -108,7 +111,7 @@ jobs:
           oom=$(docker inspect -f '{{.State.OOMKilled}}' "$cid")
           echo "exit code: $code, OOM-killed: $oom, stopped after ${elapsed_ms}ms (grace ${grace_s}s)"
           test "$code" = 0 || { echo "server did not exit 0 on SIGTERM"; exit 1; }
-          test "$oom" = false
+          test "$oom" = false || { echo "server was OOM-killed"; exit 1; }
           test "$elapsed_ms" -lt $(( grace_s * 1000 )) \
             || { echo "server did not stop within the grace period"; exit 1; }
 
