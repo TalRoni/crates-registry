@@ -316,8 +316,7 @@ impl<R: std::io::Read> std::io::Read for LimitedReader<R> {
         let max = buf.len().min(self.remaining.saturating_add(1) as usize);
         let n = self.inner.read(&mut buf[..max])?;
         if n as u64 > self.remaining {
-            return Err(std::io::Error::new(
-                ErrorKind::Other,
+            return Err(std::io::Error::other(
                 "crate exceeds the maximum unpacked size",
             ));
         }

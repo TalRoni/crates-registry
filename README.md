@@ -14,6 +14,10 @@ Crates Registry can be installed with cargo:
 ```bash
 $ cargo install crates-registry
 ```
+Building from source (a checkout of this repository) needs Rust 1.88 or newer with the locked dependencies
+(`cargo build --release --locked`, or `cargo install --locked --path .`; build the frontend first, `build.rs`
+needs `frontend/build`). Without `--locked`, cargo may pick newer dependencies that need a newer Rust.
+
 Also available in docker (recommended for serving use):
 ```bash
 $ docker run -d --name crates-registry --stop-timeout 40 -e RUST_LOG=info -v /path/to/mirror-folder:/registry -p 80:8080 talroni/crates-registry:latest serve -b 0.0.0.0:8080 -s <server ip>:80 --root-registry /registry
@@ -325,12 +329,16 @@ Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish
 
 ## Contributing / CI
 
-Every push and pull request runs four CI jobs defined in
+Every push and pull request runs five CI jobs defined in
 `.github/workflows/docker-image.yml`:
 * `build-and-test` — builds the Docker image and runs `cargo test` inside it.
 * `lint` — `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --all-features -- -D warnings`. A PR with
   formatting drift or new clippy warnings will fail this job.
+* `msrv` — `cargo check --locked --all-targets` with exactly the minimum Rust
+  version declared as `rust-version` in `Cargo.toml`. If a dependency update
+  needs a newer Rust, raise `rust-version` and the version under
+  [Installation](#installation) together; the job also fails if they differ.
 * `audit` — `cargo audit` against the dependency tree, failing on any
   advisory.
 * `compose-smoke` — builds the final (runtime) stage of the image and starts
@@ -343,7 +351,7 @@ Every push and pull request runs four CI jobs defined in
   set (`.github/workflows/compose-smoke.yml`). The release
   workflow runs the same check and does not push an image if it fails.
 
-Run the first three checks locally before opening a PR:
+Run the `lint` and `audit` checks locally before opening a PR:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings

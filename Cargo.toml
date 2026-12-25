@@ -3,7 +3,9 @@ name = "crates-registry"
 version = "0.1.5"
 authors = ["Tal Y Roni <tal.inon.16@gmail.com>"]
 edition = "2021"
-rust-version = "1.70"
+# The real minimum for the locked dependencies; the `msrv` CI job builds with
+# exactly this version. Update it here and in README.md (#85).
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 homepage = "https://github.com/TalRoni/crates-registry"
 repository = "https://github.com/TalRoni/crates-registry.git"
