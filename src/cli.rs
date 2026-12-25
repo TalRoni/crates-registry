@@ -34,11 +34,12 @@ pub enum Commands {
 #[derive(Args)]
 pub struct UnpackLimitArgs {
     /// Maximum total size, in bytes, a pack file may unpack to. Larger packs
-    /// are rejected as a whole. Raise it for toolchain packs: a recent
-    /// toolchain for a single platform can already exceed the default.
+    /// are rejected as a whole. The default is 2 GiB; raise it for packs with
+    /// several toolchains for several platforms.
     #[arg(long, value_name = "BYTES", env = "REGISTRY_MAX_UNPACKED_SIZE", default_value_t = UnpackLimits::DEFAULT_MAX_TOTAL_BYTES, value_parser = clap::value_parser!(u64).range(1..))]
     pub max_unpacked_size: u64,
-    /// Maximum size, in bytes, a single file in a pack may unpack to.
+    /// Maximum size, in bytes, a single file in a pack may unpack to. The
+    /// default is 512 MiB.
     #[arg(long, value_name = "BYTES", env = "REGISTRY_MAX_UNPACKED_ENTRY_SIZE", default_value_t = UnpackLimits::DEFAULT_MAX_ENTRY_BYTES, value_parser = clap::value_parser!(u64).range(1..))]
     pub max_unpacked_entry_size: u64,
 }

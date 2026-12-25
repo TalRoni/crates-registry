@@ -126,10 +126,36 @@ pub struct UnpackLimits {
 }
 
 impl UnpackLimits {
-    /// Default for [`UnpackLimits::max_total_bytes`] (512 MiB).
-    pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
-    /// Default for [`UnpackLimits::max_entry_bytes`] (512 MiB).
+    /// Default for [`UnpackLimits::max_total_bytes`] (2 GiB). A current
+    /// toolchain for one platform is a bit over 512 MiB, so this fits
+    /// stable plus nightly for one platform.
+    pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    /// Default for [`UnpackLimits::max_entry_bytes`] (512 MiB). The largest
+    /// files `pack` downloads, the combined `rust-*.tar.xz` installers, are
+    /// about 210 MiB for x86_64 Linux and 320 MiB for the largest platform.
     pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+
+    /// Count an entry of `size` bytes towards `total`, the unpacked size of
+    /// the pack so far, and fail if that exceeds either limit.
+    fn count_entry(&self, total: &mut u64, path: &[u8], size: u64) -> Result<(), PackTooLarge> {
+        if size > self.max_entry_bytes {
+            return Err(PackTooLarge(format!(
+                "{} unpacks to {size} bytes, over the limit of {} bytes per entry \
+                 (--max-unpacked-entry-size)",
+                String::from_utf8_lossy(path),
+                self.max_entry_bytes
+            )));
+        }
+        *total = total.saturating_add(size);
+        if *total > self.max_total_bytes {
+            return Err(PackTooLarge(format!(
+                "its contents unpack to more than the limit of {} bytes in total \
+                 (--max-unpacked-size)",
+                self.max_total_bytes
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for UnpackLimits {
@@ -718,24 +744,7 @@ fn extract_limited(packed_file: &Path, staging: &Path, limits: UnpackLimits) -> 
     for entry in archive.entries()? {
         let mut entry = entry.context("failed to read the pack file")?;
         let size = entry.size();
-        if size > limits.max_entry_bytes {
-            return Err(PackTooLarge(format!(
-                "{} unpacks to {size} bytes, over the limit of {} bytes per entry \
-                 (--max-unpacked-entry-size)",
-                String::from_utf8_lossy(&entry.path_bytes()),
-                limits.max_entry_bytes
-            ))
-            .into());
-        }
-        total = total.saturating_add(size);
-        if total > limits.max_total_bytes {
-            return Err(PackTooLarge(format!(
-                "its contents unpack to more than the limit of {} bytes in total \
-                 (--max-unpacked-size)",
-                limits.max_total_bytes
-            ))
-            .into());
-        }
+        limits.count_entry(&mut total, &entry.path_bytes(), size)?;
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             bail!(
@@ -1653,11 +1662,33 @@ mod tests {
 
     #[test]
     fn default_unpack_limits() {
-        assert_eq!(UnpackLimits::default(), limits(512 * MIB, 512 * MIB));
+        assert_eq!(UnpackLimits::default(), limits(2048 * MIB, 512 * MIB));
+    }
+
+    /// The defaults accept real packs, such as the README's `pack` example
+    /// (two toolchains, about 827 MiB), and reject the first byte over 2 GiB.
+    /// Only the check `extract_limited` makes per entry is run, on sizes.
+    #[test]
+    fn default_limits_accept_real_pack_sizes() {
+        let count = |sizes: &[u64]| {
+            let mut total = 0;
+            sizes
+                .iter()
+                .try_for_each(|&s| UnpackLimits::default().count_entry(&mut total, b"dist/f", s))
+                .map(|()| total)
+                .map_err(|e| e.to_string())
+        };
+
+        assert_eq!(count(&[210 * MIB, 210 * MIB, 407 * MIB]), Ok(827 * MIB));
+        assert_eq!(count(&[512 * MIB; 4]), Ok(2048 * MIB));
+        let err = count(&[512 * MIB, 512 * MIB, 512 * MIB, 512 * MIB, 1]).unwrap_err();
+        assert!(err.contains("--max-unpacked-size"), "{err}");
+        let err = count(&[512 * MIB + 1]).unwrap_err();
+        assert!(err.contains("--max-unpacked-entry-size"), "{err}");
     }
 
     /// A pack of a few KiB whose sparse entry is otherwise valid (correct
-    /// checksum) but expands past the default limit.
+    /// checksum) but expands past the default per-entry limit.
     #[tokio::test]
     async fn tiny_pack_with_huge_sparse_entry_is_rejected_by_default() {
         let work = TempDir::new().unwrap();
