@@ -1121,12 +1121,46 @@ struct MigrationState {
     /// new) pairs, so the caller can commit them even if a later move
     /// fails.
     moves: Vec<(PathBuf, PathBuf)>,
-    /// Number of files the migration had to leave alone for manual
-    /// resolution (case collisions, blocked renames). A run with
+    /// Number of files the migration had to leave alone, either for
+    /// manual resolution (case collisions, blocked renames) or because it
+    /// could not see or read them, which may be temporary. A run with
     /// leftovers is not a complete migration.
     leftovers: usize,
     /// Directory listings, shared by all phases of a run (issue #75).
     cache: DirCache,
+}
+
+/// Whether `relative` (to the index root) is where the index file of a
+/// crate named like its file name belongs, in the lowercase or the legacy
+/// layout. Files elsewhere (e.g. `LICENSE` in the root) are no index files
+/// unless their contents say so.
+fn is_index_file_path(relative: &Path) -> bool {
+    let Some(name) = relative.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    is_valid_crate_name(name)
+        && relative
+            .as_os_str()
+            .eq_ignore_ascii_case(crate_path(name).join(name))
+}
+
+/// Whether [`read_entries`] failed to read the file, rather than to make
+/// sense of its contents (`InvalidData`: not UTF-8).
+fn is_read_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|err| err.kind() != ErrorKind::InvalidData)
+}
+
+/// Whether a regular file exists at `path`; an error if that cannot be
+/// determined (unlike `Path::is_file`).
+fn try_is_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Move index and `.crate` files stored under a mixed-case name (as done
@@ -1148,6 +1182,9 @@ fn migrate_legacy_paths_blocking(
     let mut files = Vec::new();
     collect_files(index_root, &mut files)?;
     files.sort();
+    // `.crate` files found at neither path: how many, and the first one.
+    // Summarized in one warning, as a missing crates folder affects all.
+    let mut missing: Option<(usize, PathBuf)> = None;
 
     for file in files {
         let Ok(relative) = file.strip_prefix(index_root).map(Path::to_path_buf) else {
@@ -1164,13 +1201,23 @@ fn migrate_legacy_paths_blocking(
         let entries = match read_entries(&file) {
             Ok(entries) => entries,
             Err(err) => {
-                // Not a leftover: no later run could migrate it either,
-                // and files like `LICENSE` would block the marker forever.
                 warn!("not migrating {}: {:#}", file.display(), err);
+                // A later run can migrate it once it is readable or
+                // repaired. Unparsable files that are not at the path of
+                // an index file (e.g. `LICENSE`) are something else and
+                // must not block the marker forever.
+                if is_read_error(&err) || is_index_file_path(&relative) {
+                    state.leftovers += 1;
+                }
                 continue;
             }
         };
         let Some(name) = entries.iter().next().map(|entry| entry.name.clone()) else {
+            // An empty index file has lost its contents.
+            if is_index_file_path(&relative) {
+                warn!("not migrating {}: file is empty", file.display());
+                state.leftovers += 1;
+            }
             continue;
         };
         if !is_valid_crate_name(&name) || !name.eq_ignore_ascii_case(file_name) {
@@ -1226,8 +1273,25 @@ fn migrate_legacy_paths_blocking(
             let new_relative =
                 crate_path(&entry.name).join(crate_file_name(&entry.name, &entry.vers));
             let new = crates_folder.join(&new_relative);
-            if old == new || !old.is_file() {
+            if old == new {
                 continue;
+            }
+            // Unless the file is at one of the two paths, it may only be
+            // temporarily out of sight (e.g. crates folder not mounted).
+            match try_is_file(&old) {
+                Ok(true) => (),
+                Ok(false) => {
+                    if !new.is_file() {
+                        state.leftovers += 1;
+                        missing.get_or_insert((0, new)).0 += 1;
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    warn!("cannot check crate file {}: {}", old.display(), err);
+                    state.leftovers += 1;
+                    continue;
+                }
             }
             if new.exists() {
                 if same_file(&old, &new) {
@@ -1247,6 +1311,13 @@ fn migrate_legacy_paths_blocking(
             state.cache.invalidate();
             move_file(&old, &new, crates_folder)?;
         }
+    }
+    if let Some((count, first)) = missing {
+        warn!(
+            "{} crate file(s) listed in the index not found, e.g. {}",
+            count,
+            first.display()
+        );
     }
     Ok(())
 }
@@ -1273,7 +1344,14 @@ fn find_committed_moves(index_root: &Path, committed: &[PathBuf], state: &mut Mi
         if !is_valid_crate_name(file_name) || moved.contains(path) {
             continue;
         }
+        // A committed index file that is gone from disk may come back, and
+        // would have to be migrated then.
+        let missing = is_index_file_path(path) && !index_root.join(path).is_file();
         let expected = crate_path(file_name).join(index_file_name(file_name));
+        if missing && !index_root.join(&expected).is_file() {
+            state.leftovers += 1;
+            continue;
+        }
         if &expected == path
             || committed_set.contains(expected.as_path())
             || exists_exactly(&mut state.cache, index_root, path)
@@ -1294,6 +1372,8 @@ fn find_committed_moves(index_root: &Path, committed: &[PathBuf], state: &mut Mi
                 }
                 // A different crate there: a case collision.
                 Ok(Some(_)) => state.leftovers += 1,
+                // Unreadable, unparsable or empty: cannot tell (yet).
+                _ if missing => state.leftovers += 1,
                 _ => (),
             }
         }
@@ -1468,8 +1548,12 @@ enum MigrationRun {
 ///
 /// The scan is skipped once a completed migration left its marker, or
 /// when there is evidently nothing to migrate (issue #75). The marker is
-/// only written after a run that succeeded and left nothing for manual
-/// resolution, so failed or partial runs scan again. Mixed-case files
+/// only written after a scan that succeeded and accounted for every index
+/// file and every `.crate` file of a mixed-case crate, so failed or
+/// partial runs, or runs that could not see everything (unreadable files,
+/// crates folder not mounted), check again. Finding nothing to migrate
+/// writes no marker either: files may be missing only temporarily, and
+/// that check is cheap. Mixed-case files
 /// brought back later (e.g. by checking out a pre-#48 index) are not
 /// migrated while the marker exists; delete it from the index's `.git`
 /// directory to scan again.
@@ -1512,8 +1596,9 @@ async fn migrate_legacy_paths_report(
     };
 
     let (report, complete) = match run {
-        MigrationRun::Marked => return Ok(MigrationReport::default()),
-        MigrationRun::NothingToMigrate => (MigrationReport::default(), true),
+        MigrationRun::Marked | MigrationRun::NothingToMigrate => {
+            return Ok(MigrationReport::default())
+        }
         MigrationRun::Scanned(state, result) => {
             // Commit whatever was moved, even if a later move failed, so
             // the served index never lags behind the working tree.
@@ -3336,12 +3421,32 @@ mod tests {
         registry.publish("plain", "1.0.0", b"p").await.unwrap();
         let marker = migration_marker(&registry);
 
-        // Nothing to migrate: no scan, and the marker is written.
+        // Nothing to migrate: no scan, but no marker either, as files may
+        // only be missing temporarily.
         let report = migrate_legacy_paths_report(&registry.index, &registry.crates)
             .await
             .unwrap();
         assert!(!report.scanned);
+        assert!(!marker.exists());
+
+        // A completed migration writes the marker.
+        add_legacy_crate(&registry).await;
+        let report = migrate_legacy_paths_report(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+        assert!(report.scanned);
         assert!(marker.is_file());
+        std::fs::remove_file(root.join("my/cr/mycrate")).unwrap();
+        std::fs::remove_file(registry.crate_file("MyCrate", "1.0.0")).unwrap();
+        registry
+            .index
+            .commit_changes(
+                std::iter::empty::<PathBuf>(),
+                vec!["my/cr/mycrate"],
+                "remove",
+            )
+            .await
+            .unwrap();
 
         // With the marker, legacy paths are not even looked for.
         add_legacy_crate(&registry).await;
@@ -3509,6 +3614,177 @@ mod tests {
             .await
             .unwrap();
         assert!(!report.scanned);
+    }
+
+    /// Run the migration while something is wrong, which must not write the
+    /// marker, then `repair` it and check that the next run migrates
+    /// `MyCrate` completely and only then writes the marker.
+    async fn assert_migrated_after_repair(registry: &Registry, repair: impl FnOnce()) {
+        let marker = migration_marker(registry);
+        migrate_legacy_paths(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+        assert!(!marker.exists(), "marker written by an incomplete run");
+
+        repair();
+        let report = migrate_legacy_paths_report(&registry.index, &registry.crates)
+            .await
+            .unwrap();
+        assert!(report.scanned);
+        assert_eq!(
+            std::fs::read(registry.crate_file("MyCrate", "1.0.0")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            committed_paths(registry.index.root()),
+            vec!["config.json", "my/cr/mycrate"]
+        );
+        // The migrated version is still immutable.
+        assert!(registry
+            .publish("MyCrate", "1.0.0", b"different")
+            .await
+            .is_err());
+        assert!(marker.is_file());
+    }
+
+    /// Legacy index files that are truncated, emptied, not UTF-8 or missing
+    /// are migrated once they are repaired (issue #75 review).
+    #[tokio::test]
+    async fn broken_index_file_is_migrated_once_repaired() {
+        for broken in [
+            Some(&b"{\"name\":\"MyCr"[..]),
+            Some(b""),
+            Some(b"\xff"),
+            None,
+        ] {
+            let registry = Registry::new().await;
+            add_legacy_crate(&registry).await;
+            let dir = registry.index.root().join("My/Cr");
+            let file = dir.join("MyCrate");
+            let contents = std::fs::read(&file).unwrap();
+            match broken {
+                Some(broken) => std::fs::write(&file, broken).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+            assert_migrated_after_repair(&registry, || std::fs::write(&file, contents).unwrap())
+                .await;
+        }
+    }
+
+    /// The same for an index file already at its lowercase path whose
+    /// `.crate` file is not (issue #75 review).
+    #[tokio::test]
+    async fn broken_lowercase_index_file_is_migrated_once_repaired() {
+        let registry = Registry::new().await;
+        add_legacy_crate(&registry).await;
+        let root = registry.index.root().to_path_buf();
+        let file = root.join("my/cr/mycrate");
+        let contents = std::fs::read(root.join("My/Cr/MyCrate")).unwrap();
+        move_file(&root.join("My/Cr/MyCrate"), &file, &root).unwrap();
+        registry
+            .index
+            .commit_changes(vec!["my/cr/mycrate"], vec!["My/Cr/MyCrate"], "lowercase")
+            .await
+            .unwrap();
+        std::fs::write(&file, "{").unwrap();
+        assert_migrated_after_repair(&registry, || std::fs::write(&file, contents).unwrap()).await;
+    }
+
+    /// Set the mode of `path`. Returns whether it is enforced (it is not
+    /// for root, as in some CI containers).
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32, probe: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        File::open(probe).is_err()
+    }
+
+    /// A legacy index file that cannot be read is migrated once it can be,
+    /// even from a path where no index file belongs: without its contents,
+    /// it cannot be ruled out (issue #75 review).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_index_file_is_migrated_once_readable() {
+        for misplaced in [false, true] {
+            let registry = Registry::new().await;
+            add_legacy_crate(&registry).await;
+            let root = registry.index.root();
+            let mut file = root.join("My/Cr/MyCrate");
+            if misplaced {
+                let moved = root.join("MyCrate");
+                move_file(&file, &moved, root).unwrap();
+                registry
+                    .index
+                    .commit_changes(vec!["MyCrate"], vec!["My/Cr/MyCrate"], "misplaced")
+                    .await
+                    .unwrap();
+                file = moved;
+            }
+            if !set_mode(&file, 0o000, &file) {
+                return;
+            }
+            assert_migrated_after_repair(&registry, || {
+                set_mode(&file, 0o644, &file);
+            })
+            .await;
+        }
+    }
+
+    /// `.crate` files in a directory that cannot be searched are migrated
+    /// once it can be (issue #75 review).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsearchable_crate_dir_is_migrated_once_searchable() {
+        let registry = Registry::new().await;
+        add_legacy_crate(&registry).await;
+        let dir = registry.crates.join("My/Cr");
+        let file = dir.join("MyCrate-1.0.0.crate");
+        if !set_mode(&dir, 0o600, &file) {
+            set_mode(&dir, 0o755, &file);
+            return;
+        }
+        assert_migrated_after_repair(&registry, || {
+            set_mode(&dir, 0o755, &file);
+        })
+        .await;
+    }
+
+    /// `.crate` files are migrated even if the crates folder was missing
+    /// or empty (e.g. not mounted) on an earlier start, whether that start
+    /// ran the scan or found nothing to migrate (issue #75 review).
+    #[tokio::test]
+    async fn crates_folder_missing_once_is_migrated_later() {
+        for (empty_dir, scan) in [(false, true), (true, true), (false, false), (true, false)] {
+            let registry = Registry::new().await;
+            add_legacy_crate(&registry).await;
+            let root = registry.index.root().to_path_buf();
+            if !scan {
+                // Index already lowercase: nothing to migrate in sight.
+                move_file(
+                    &root.join("My/Cr/MyCrate"),
+                    &root.join("my/cr/mycrate"),
+                    &root,
+                )
+                .unwrap();
+                registry
+                    .index
+                    .commit_changes(vec!["my/cr/mycrate"], vec!["My/Cr/MyCrate"], "lowercase")
+                    .await
+                    .unwrap();
+            }
+            let away = registry.crates.with_file_name("away");
+            std::fs::rename(&registry.crates, &away).unwrap();
+            if empty_dir {
+                std::fs::create_dir(&registry.crates).unwrap();
+            }
+            assert_migrated_after_repair(&registry, || {
+                if empty_dir {
+                    std::fs::remove_dir(&registry.crates).unwrap();
+                }
+                std::fs::rename(&away, &registry.crates).unwrap();
+            })
+            .await;
+        }
     }
 
     // Regression tests for issue #65: the uploaded `.crate` must be a
