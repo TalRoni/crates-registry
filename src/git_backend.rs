@@ -500,10 +500,9 @@ fn response_body(
             let mut receiver = receiver?;
             match receiver.recv().await {
                 Some(bytes) => Some((Ok(bytes), Some(receiver))),
-                None if aborted.load(Ordering::SeqCst) => Some((
-                    Err(io::Error::new(io::ErrorKind::Other, "git response aborted")),
-                    None,
-                )),
+                None if aborted.load(Ordering::SeqCst) => {
+                    Some((Err(io::Error::other("git response aborted")), None))
+                }
                 None => None,
             }
         }

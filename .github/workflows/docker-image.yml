@@ -59,6 +59,49 @@ jobs:
       - name: cargo clippy -D warnings
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+  # Builds with exactly the `rust-version` declared in Cargo.toml, so that it
+  # can't drift from what the locked dependencies need (#85).
+  msrv:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: |
+          version=$(sed -nE 's/^rust-version *= *"([^"]*)".*/\1/p' Cargo.toml)
+          echo "rust-version: $version"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] \
+            || { echo "no valid rust-version in Cargo.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: README states the same minimum version
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: |
+          grep -qF "Rust $MSRV or newer" README.md \
+            || { echo "README.md does not say \"Rust $MSRV or newer\""; exit 1; }
+
+      - name: Install that Rust version
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Cache cargo registry/target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Provide a frontend/build placeholder (build.rs requires it)
+        run: mkdir -p frontend/build && echo '<html></html>' > frontend/build/index.html
+
+      - name: cargo check --locked with the minimum Rust version
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: |
+          cargo "+$MSRV" --version
+          cargo "+$MSRV" check --locked --all-targets
+
   audit:
     runs-on: ubuntu-latest
 
