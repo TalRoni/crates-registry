@@ -39,6 +39,7 @@ use crate::git_backend::git_index_route;
 use crate::git_backend::GitBackend;
 use crate::git_backend::GitBackendLimits;
 use crate::index::Index;
+use crate::pack::UnpackLimits;
 use crate::public_url::PublicUrl;
 use crate::publish::crate_file_name;
 use crate::publish::crate_path;
@@ -240,7 +241,7 @@ pub async fn serve_with_shutdown(
 
 /// The general form of [`serve`]: explicit git index limits (see
 /// [`serve_with_git_limits`], #67) and graceful shutdown (see
-/// [`serve_with_shutdown`], #69), with default connection limits (see
+/// [`serve_with_shutdown`], #69), with default connection and unpack limits (see
 /// [`serve_with_limits_and_shutdown`]).
 ///
 /// In-flight `/git/index` requests are drained like any other request: a
@@ -268,6 +269,7 @@ pub async fn serve_with_git_limits_and_shutdown(
         tls,
         git_limits,
         ConnectionLimits::default(),
+        UnpackLimits::default(),
         shutdown,
         shutdown_timeout,
     )
@@ -320,7 +322,8 @@ impl Default for ConnectionLimits {
 /// The most general form of [`serve`]: like
 /// [`serve_with_git_limits_and_shutdown`], plus explicit client connection
 /// limits (connection cap, HTTP/2 keep-alive and stream limits, see
-/// [`ConnectionLimits`] and #79). This is what the `serve` CLI command
+/// [`ConnectionLimits`] and #79) and limits on what an uploaded pack file may
+/// expand to ([`UnpackLimits`], #82). This is what the `serve` CLI command
 /// uses.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_limits_and_shutdown(
@@ -331,6 +334,7 @@ pub async fn serve_with_limits_and_shutdown(
     tls: Option<(PathBuf, PathBuf)>,
     git_limits: GitBackendLimits,
     connection_limits: ConnectionLimits,
+    unpack_limits: UnpackLimits,
     shutdown: impl Future<Output = ()> + Send,
     shutdown_timeout: Duration,
 ) -> Result<()> {
@@ -379,7 +383,7 @@ pub async fn serve_with_limits_and_shutdown(
         .context("failed to migrate crate paths to lowercase")?;
 
     // `/api/load-pack-file` merges packed crates into this index (#63).
-    let frontend = serve_frontend(root, token.clone(), git_index.clone());
+    let frontend = serve_frontend(root, token.clone(), git_index.clone(), unpack_limits);
 
     // `GET /me`: onboarding page with the cargo config snippet and
     // instructions for obtaining the shared token so a user can

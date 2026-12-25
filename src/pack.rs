@@ -105,6 +105,42 @@ pub struct AlreadyPublished;
 )]
 pub struct CorruptPack(pub Vec<String>);
 
+/// The pack expands to more than the [`UnpackLimits`] allow (#82). Unlike
+/// [`CorruptPack`] the file itself may be fine, so the message names the
+/// setting to raise. Nothing from the pack was unpacked.
+#[derive(Debug, Error)]
+#[error("pack file is too large to unpack; nothing was unpacked: {0}")]
+pub struct PackTooLarge(String);
+
+/// Limits on what a pack may expand to (#82). The size of the pack file
+/// says little about that: a GNU sparse entry of a few hundred bytes can
+/// describe a file of many GiB, all of which would have to be hashed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnpackLimits {
+    /// Maximum unpacked size of the whole pack, in bytes
+    /// (`--max-unpacked-size`).
+    pub max_total_bytes: u64,
+    /// Maximum unpacked size of a single entry, in bytes
+    /// (`--max-unpacked-entry-size`).
+    pub max_entry_bytes: u64,
+}
+
+impl UnpackLimits {
+    /// Default for [`UnpackLimits::max_total_bytes`] (512 MiB).
+    pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+    /// Default for [`UnpackLimits::max_entry_bytes`] (512 MiB).
+    pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+}
+
+impl Default for UnpackLimits {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: Self::DEFAULT_MAX_TOTAL_BYTES,
+            max_entry_bytes: Self::DEFAULT_MAX_ENTRY_BYTES,
+        }
+    }
+}
+
 const SHA256_SUFFIX: &str = ".sha256";
 
 fn is_sha256_file(rel: &Path) -> bool {
@@ -662,22 +698,115 @@ struct StagedPack {
     crates: Vec<PackedCrate>,
 }
 
+/// Extract the pack into `staging` entry by entry, enforcing `limits` (#82).
+///
+/// `Entry::size()` is the number of bytes `tar` is about to write for the
+/// entry, not just a header claim: a regular entry is copied up to exactly
+/// that size, and for a sparse entry it is the expanded size, holes
+/// included, which `tar` has checked against the entry's block map. So
+/// sizes are checked before each entry is written, and a pack over a limit
+/// is given up on without writing the entry that exceeds it.
+///
+/// Links are rejected here: `pack` never writes them, and hard links would
+/// let one entry be hashed any number of times while being counted once.
+fn extract_limited(packed_file: &Path, staging: &Path, limits: UnpackLimits) -> Result<()> {
+    // As in `Archive::unpack`: needed for long paths on Windows.
+    let staging = &staging.canonicalize()?;
+    let mut archive = Archive::new(File::open(packed_file)?);
+    let mut total = 0u64;
+    let mut directories = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry.context("failed to read the pack file")?;
+        let size = entry.size();
+        if size > limits.max_entry_bytes {
+            return Err(PackTooLarge(format!(
+                "{} unpacks to {size} bytes, over the limit of {} bytes per entry \
+                 (--max-unpacked-entry-size)",
+                String::from_utf8_lossy(&entry.path_bytes()),
+                limits.max_entry_bytes
+            ))
+            .into());
+        }
+        total = total.saturating_add(size);
+        if total > limits.max_total_bytes {
+            return Err(PackTooLarge(format!(
+                "its contents unpack to more than the limit of {} bytes in total \
+                 (--max-unpacked-size)",
+                limits.max_total_bytes
+            ))
+            .into());
+        }
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            bail!(
+                "pack file contains an unsupported entry (only regular files and directories are allowed): {}",
+                String::from_utf8_lossy(&entry.path_bytes())
+            );
+        }
+        // `tar` also treats old-style entries with a trailing slash as
+        // directories.
+        if entry_type.is_dir()
+            || (entry.header().as_ustar().is_none() && entry.path_bytes().ends_with(b"/"))
+        {
+            directories.push(entry);
+        } else {
+            entry.unpack_in(staging)?;
+        }
+    }
+    // Like `Archive::unpack`, apply directories last and children first, so
+    // that restrictive permissions don't get in the way of their contents.
+    directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut dir in directories {
+        if dir.unpack_in(staging)? {
+            make_accessible(staging, &dir.path()?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Give the owner full access to the staged directory `rel`. With e.g. mode
+/// 000 from the pack, neither verification nor the cleanup of the staging
+/// directory could get into it, and a rejected pack would stay on disk.
+#[cfg(unix)]
+fn make_accessible(staging: &Path, rel: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut path = staging.to_path_buf();
+    path.extend(
+        rel.components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_))),
+    );
+    let mode = fs::symlink_metadata(&path)?.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_accessible(_staging: &Path, _rel: &Path) -> Result<()> {
+    Ok(())
+}
+
 /// Extract `packed_file` and verify it as a whole before anything in the
 /// registry is touched (blocking):
 ///
+/// * it may not expand to more than `limits` ([`extract_limited`]);
 /// * only toolchain areas and `crates-pack/` may appear in the pack;
 /// * every toolchain file is checked against its `.sha256` or the channel
 ///   manifest that lists it, and every packed crate against the `cksum`
 ///   of its index entry; a corrupt, truncated or unchecksummed file
 ///   rejects the whole pack with a [`CorruptPack`] error naming every bad
 ///   file (#61, #63).
-fn stage_and_verify(packed_file: &Path, root_registry: &Path) -> Result<StagedPack> {
+fn stage_and_verify(
+    packed_file: &Path,
+    root_registry: &Path,
+    limits: UnpackLimits,
+) -> Result<StagedPack> {
     fs::create_dir_all(root_registry)?;
     let staging = tempfile::Builder::new()
         .prefix(".unpack-staging-")
         .tempdir_in(root_registry)?;
-    let mut archive = Archive::new(File::open(packed_file)?);
-    archive.unpack(staging.path())?;
+    extract_limited(packed_file, staging.path(), limits)?;
 
     let mut files = Vec::new();
     staged_files(staging.path(), staging.path(), &mut files)?;
@@ -842,20 +971,27 @@ pub(crate) async fn unpack_with_index(
     packed_file: &Path,
     root_registry: &Path,
     index: Option<Arc<Index>>,
+    limits: UnpackLimits,
 ) -> Result<()> {
     crate::critical::spawn(unpack_task(
         packed_file.to_path_buf(),
         root_registry.to_path_buf(),
         index,
+        limits,
     ))
     .await
     .context("unpack task failed")?
 }
 
-async fn unpack_task(packed_file: PathBuf, root: PathBuf, index: Option<Arc<Index>>) -> Result<()> {
+async fn unpack_task(
+    packed_file: PathBuf,
+    root: PathBuf,
+    index: Option<Arc<Index>>,
+    limits: UnpackLimits,
+) -> Result<()> {
     let staged = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || stage_and_verify(&packed_file, &root)).await??
+        tokio::task::spawn_blocking(move || stage_and_verify(&packed_file, &root, limits)).await??
     };
 
     let _unpack_guard = UNPACK_LOCK.lock().await;
@@ -951,7 +1087,18 @@ async fn unpack_task(packed_file: PathBuf, root: PathBuf, index: Option<Arc<Inde
     Ok(())
 }
 
+/// [`unpack_with_limits`] with the default [`UnpackLimits`].
 pub async fn unpack(packed_file: &Path, root_registry: &Path) -> Result<()> {
+    unpack_with_limits(packed_file, root_registry, UnpackLimits::default()).await
+}
+
+/// Unpack a pack file into the registry at `root_registry`, rejecting it if
+/// it expands to more than `limits`.
+pub async fn unpack_with_limits(
+    packed_file: &Path,
+    root_registry: &Path,
+    limits: UnpackLimits,
+) -> Result<()> {
     info!(
         "Unpacking file installations...\n
         Packed file: {}\n
@@ -960,7 +1107,7 @@ pub async fn unpack(packed_file: &Path, root_registry: &Path) -> Result<()> {
         root_registry.display()
     );
 
-    unpack_with_index(packed_file, root_registry, None).await?;
+    unpack_with_index(packed_file, root_registry, None, limits).await?;
 
     info!("The unpacking finished");
     Ok(())
@@ -1419,6 +1566,228 @@ mod tests {
         assert!(err.to_string().contains("unsupported entry"), "{err}");
         assert!(fs::symlink_metadata(root.path().join("dist/link")).is_err());
     }
+
+    // ---- Regression tests for issue #82 (unpacked size limits) ----
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// Append a GNU sparse entry of `size` bytes that is one big hole
+    /// followed by a 512-byte data block.
+    fn append_sparse(builder: &mut tar::Builder<File>, path: &str, size: u64) {
+        fn octal(field: &mut [u8; 12], value: u64) {
+            field.copy_from_slice(format!("{value:011o}\0").as_bytes());
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_path(path).unwrap();
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_size(512);
+        let gnu = header.as_gnu_mut().unwrap();
+        octal(&mut gnu.sparse[0].offset, size - 512);
+        octal(&mut gnu.sparse[0].numbytes, 512);
+        octal(&mut gnu.realsize, size);
+        header.set_cksum();
+        builder.append(&header, &[b'x'; 512][..]).unwrap();
+    }
+
+    fn append_file(builder: &mut tar::Builder<File>, path: &str, data: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(data.len() as u64);
+        builder.append_data(&mut header, path, data).unwrap();
+    }
+
+    /// A pack with a sparse file of `size` bytes and its correct checksum.
+    fn sparse_pack(work: &Path, size: u64) -> PathBuf {
+        let mut hasher = Sha256::new();
+        let zeros = vec![0u8; MIB as usize];
+        let mut left = size - 512;
+        while left > 0 {
+            let n = left.min(MIB);
+            hasher.update(&zeros[..n as usize]);
+            left -= n;
+        }
+        hasher.update([b'x'; 512]);
+        let line = format!("{:x}  sparse.bin\n", hasher.finalize());
+
+        let pack = work.join("sparse.tar");
+        let mut builder = tar::Builder::new(File::create(&pack).unwrap());
+        append_file(&mut builder, "dist/sparse.bin.sha256", line.as_bytes());
+        append_sparse(&mut builder, "dist/sparse.bin", size);
+        builder.finish().unwrap();
+        pack
+    }
+
+    fn limits(max_total_bytes: u64, max_entry_bytes: u64) -> UnpackLimits {
+        UnpackLimits {
+            max_total_bytes,
+            max_entry_bytes,
+        }
+    }
+
+    /// Unpack `pack` into a registry that already holds a toolchain and a
+    /// `.crate`, expect `PackTooLarge`, and check that the registry is
+    /// unchanged and staging is gone.
+    async fn assert_too_large(pack: &Path, limits: UnpackLimits) -> String {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        unpack(&x86_pack(work.path()), root.path()).await.unwrap();
+        fs::create_dir_all(root.path().join("crates/st/or")).unwrap();
+        fs::write(
+            root.path().join("crates/st/or/stored-1.0.0.crate"),
+            "stored",
+        )
+        .unwrap();
+        let before = snapshot(root.path());
+
+        let err = unpack_with_limits(pack, root.path(), limits)
+            .await
+            .unwrap_err();
+        let err = err
+            .downcast::<PackTooLarge>()
+            .expect("expected a PackTooLarge error");
+        assert_eq!(snapshot(root.path()), before, "registry changed");
+        assert_eq!(staging_dirs(root.path()), Vec::<String>::new());
+        err.to_string()
+    }
+
+    #[test]
+    fn default_unpack_limits() {
+        assert_eq!(UnpackLimits::default(), limits(512 * MIB, 512 * MIB));
+    }
+
+    /// A pack of a few KiB whose sparse entry is otherwise valid (correct
+    /// checksum) but expands past the default limit.
+    #[tokio::test]
+    async fn tiny_pack_with_huge_sparse_entry_is_rejected_by_default() {
+        let work = TempDir::new().unwrap();
+        let pack = sparse_pack(work.path(), 513 * MIB);
+        assert!(fs::metadata(&pack).unwrap().len() < 8192);
+        let err = assert_too_large(&pack, UnpackLimits::default()).await;
+        assert!(err.contains("dist/sparse.bin"), "{err}");
+        assert!(err.contains("--max-unpacked-entry-size"), "{err}");
+    }
+
+    /// Sparse entries are not banned, only counted at their expanded size,
+    /// for both limits.
+    #[tokio::test]
+    async fn sparse_entries_count_at_expanded_size() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let pack = sparse_pack(work.path(), MIB);
+        let sidecar = 64 + "  sparse.bin\n".len() as u64;
+
+        let err = assert_too_large(&pack, limits(10 * MIB, MIB - 1)).await;
+        assert!(err.contains("--max-unpacked-entry-size"), "{err}");
+        let err = assert_too_large(&pack, limits(MIB + sidecar - 1, MIB)).await;
+        assert!(err.contains("--max-unpacked-size"), "{err}");
+
+        unpack_with_limits(&pack, root.path(), limits(MIB + sidecar, MIB))
+            .await
+            .unwrap();
+        let data = fs::read(root.path().join("dist/sparse.bin")).unwrap();
+        assert_eq!(data.len() as u64, MIB);
+        assert!(data.ends_with(&[b'x'; 512]));
+    }
+
+    #[tokio::test]
+    async fn oversized_entry_is_rejected() {
+        let work = TempDir::new().unwrap();
+        let pack = make_pack(work.path(), "big", &[("dist/big.bin", "b".repeat(4097))]);
+        let err = assert_too_large(&pack, limits(MIB, 4096)).await;
+        assert!(err.contains("dist/big.bin"), "{err}");
+        assert!(err.contains("4097 bytes"), "{err}");
+    }
+
+    /// Every entry is within the per-entry limit, but not their sum. The
+    /// first entries have been staged by the time the limit is hit.
+    #[tokio::test]
+    async fn cumulative_size_is_limited() {
+        let work = TempDir::new().unwrap();
+        let pack = work.path().join("many.tar");
+        let mut builder = tar::Builder::new(File::create(&pack).unwrap());
+        for i in 0..5 {
+            append_file(&mut builder, &format!("dist/{i}.bin"), &[b'a'; 1000]);
+        }
+        // Overwriting an earlier entry doesn't give its bytes back.
+        append_file(&mut builder, "dist/0.bin", b"a");
+        builder.finish().unwrap();
+        let err = assert_too_large(&pack, limits(5000, 1000)).await;
+        assert!(err.contains("5000 bytes in total"), "{err}");
+    }
+
+    /// A normal pack still unpacks when it is exactly as large as allowed.
+    #[tokio::test]
+    async fn pack_exactly_at_the_limits_unpacks() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let pack = x86_pack(work.path());
+        let sizes: Vec<u64> = Archive::new(File::open(&pack).unwrap())
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().size())
+            .collect();
+        let (total, largest) = (sizes.iter().sum(), *sizes.iter().max().unwrap());
+
+        assert_too_large(&pack, limits(total - 1, largest)).await;
+        assert_too_large(&pack, limits(total, largest - 1)).await;
+        unpack_with_limits(&pack, root.path(), limits(total, largest))
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.path().join(X86)).unwrap(),
+            "x86 cargo"
+        );
+    }
+
+    /// Hard links would be hashed at full size but occupy no archive bytes.
+    #[tokio::test]
+    async fn hard_link_entries_are_rejected() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let pack = work.path().join("hardlink.tar");
+        let mut builder = tar::Builder::new(File::create(&pack).unwrap());
+        append_file(&mut builder, "dist/a", b"data");
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        builder
+            .append_link(&mut header, "dist/b", "dist/a")
+            .unwrap();
+        builder.finish().unwrap();
+
+        let err = unpack(&pack, root.path()).await.unwrap_err();
+        assert!(err.to_string().contains("unsupported entry"), "{err}");
+        assert!(!root.path().join("dist").exists());
+        assert_eq!(staging_dirs(root.path()), Vec::<String>::new());
+    }
+
+    /// Directory modes from the pack can't keep a rejected pack's staging
+    /// directory from being removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inaccessible_directories_do_not_leave_staging_behind() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let pack = work.path().join("mode.tar");
+        let mut builder = tar::Builder::new(File::create(&pack).unwrap());
+        for dir in ["dist/", "dist/sub/"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0);
+            header.set_size(0);
+            builder
+                .append_data(&mut header, dir, std::io::empty())
+                .unwrap();
+        }
+        append_file(&mut builder, "dist/sub/no-checksum", b"data");
+        builder.finish().unwrap();
+
+        let err = unpack(&pack, root.path()).await.unwrap_err();
+        assert_eq!(staging_dirs(root.path()), Vec::<String>::new());
+        assert!(err.downcast_ref::<CorruptPack>().is_some(), "{err:#}");
+    }
+
     // ---- Regression tests for issue #61 (checksum verification) ----
 
     fn hex(data: &[u8]) -> String {
@@ -2256,7 +2625,9 @@ mod tests {
             let unpack_task = {
                 let index = index.clone();
                 let root = root.path().to_path_buf();
-                tokio::spawn(async move { unpack_with_index(&pack, &root, Some(index)).await })
+                tokio::spawn(async move {
+                    unpack_with_index(&pack, &root, Some(index), UnpackLimits::default()).await
+                })
             };
             for task in tasks {
                 task.await.unwrap().unwrap();

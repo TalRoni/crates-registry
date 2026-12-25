@@ -62,7 +62,7 @@ Unpack the packed file that contains the rustup installations in the registry fo
 You can load the tar file through the UI at http://server-adress/manage-installations. Follow the instructions in the page.
 Another option is to load the tar file using the unpack command:
 ```bash
-$ crates-registry unpack --packed-file /packed_file.tar --root-registry /path/to/registry/folder
+$ crates-registry unpack --packed-file /packed_file.tar --root-registry /path/to/registry/folder --max-unpacked-size 4294967296
 ```
 Before anything is copied into the registry, every file in the pack is checked against its SHA-256: channel manifests
 and `rustup-init` binaries against the `.sha256` file shipped next to them, and component tarballs against the hash
@@ -79,6 +79,17 @@ with the same checksum are skipped, so re-unpacking a pack or unpacking over cra
 duplicates or overwrites a version. A version that exists with a *different* checksum, or a crate whose name only
 differs in case or `-`/`_` from an existing one, rejects the whole pack. A pack that adds nothing new is rejected
 with an "already exist" error.
+
+**Size limits:** by default a pack may unpack to at most 512 MiB in total, and so may any single file in it. Sparse
+entries count at their expanded size. A pack over a limit is rejected as a whole and the registry stays untouched.
+**Many regular packs are larger than the default:** a current stable toolchain for x86_64 Linux alone is already slightly
+over it, as are packs with several toolchains or platforms (including `pack` without `--rust-versions`). Pass
+`--max-unpacked-size` (in bytes) for them, as in the example above, which allows 4 GiB. `--max-unpacked-entry-size` is
+the limit for a single file and rarely needs raising. Both options (or the environment variables
+`REGISTRY_MAX_UNPACKED_SIZE` and `REGISTRY_MAX_UNPACKED_ENTRY_SIZE`) also exist for `serve`, where they apply to
+`PUT /api/load-pack-file` and the UI page. The UI only reports that the upload failed; the server's response names the
+limit. An upload to the server is also limited to 1 GiB; use the `unpack` command for larger pack files. Packs
+containing symbolic or hard links are rejected (`pack` never writes them).
 
 **Unpacking into a live server:** the supported way to load a pack into a running server is `PUT
 /api/load-pack-file` (or the UI page above), which goes through the server's own locks. Running the `unpack`

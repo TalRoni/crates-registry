@@ -3,6 +3,7 @@ use std::{net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
 use clap::{Args, Parser, Subcommand};
 
 use crate::git_backend::GitBackendLimits;
+use crate::pack::UnpackLimits;
 use crate::public_url::PublicUrl;
 use crate::serve::ConnectionLimits;
 
@@ -29,6 +30,29 @@ pub enum Commands {
     Serve(ServeArgs),
 }
 
+/// The `--max-unpacked-*` options shared by `unpack` and `serve`.
+#[derive(Args)]
+pub struct UnpackLimitArgs {
+    /// Maximum total size, in bytes, a pack file may unpack to. Larger packs
+    /// are rejected as a whole. Raise it for toolchain packs: a recent
+    /// toolchain for a single platform can already exceed the default.
+    #[arg(long, value_name = "BYTES", env = "REGISTRY_MAX_UNPACKED_SIZE", default_value_t = UnpackLimits::DEFAULT_MAX_TOTAL_BYTES, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_unpacked_size: u64,
+    /// Maximum size, in bytes, a single file in a pack may unpack to.
+    #[arg(long, value_name = "BYTES", env = "REGISTRY_MAX_UNPACKED_ENTRY_SIZE", default_value_t = UnpackLimits::DEFAULT_MAX_ENTRY_BYTES, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_unpacked_entry_size: u64,
+}
+
+impl UnpackLimitArgs {
+    /// The limits on what a pack file may expand to (#82).
+    pub fn limits(&self) -> UnpackLimits {
+        UnpackLimits {
+            max_total_bytes: self.max_unpacked_size,
+            max_entry_bytes: self.max_unpacked_entry_size,
+        }
+    }
+}
+
 #[derive(Args)]
 pub struct UnpackArgs {
     /// Path to the src compressed file (we support tar file).
@@ -37,6 +61,8 @@ pub struct UnpackArgs {
     /// Extract the compressed file here (Be carefull this will override some files).
     #[arg(short, long)]
     pub root_registry: PathBuf,
+    #[command(flatten)]
+    pub unpack_limits: UnpackLimitArgs,
 }
 
 #[derive(Args)]
@@ -147,6 +173,8 @@ pub struct ServeArgs {
     /// they are accepted again once open connections close.
     #[arg(long, env = "REGISTRY_MAX_CONNECTIONS", default_value_t = ConnectionLimits::DEFAULT_MAX_CONNECTIONS, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub max_connections: usize,
+    #[command(flatten)]
+    pub unpack_limits: UnpackLimitArgs,
 }
 
 impl ServeArgs {
@@ -216,6 +244,10 @@ mod tests {
             git_timeout: GitBackendLimits::DEFAULT_TIMEOUT.as_secs(),
             shutdown_timeout: 30,
             max_connections: ConnectionLimits::DEFAULT_MAX_CONNECTIONS,
+            unpack_limits: UnpackLimitArgs {
+                max_unpacked_size: UnpackLimits::DEFAULT_MAX_TOTAL_BYTES,
+                max_unpacked_entry_size: UnpackLimits::DEFAULT_MAX_ENTRY_BYTES,
+            },
         }
     }
 
@@ -396,6 +428,51 @@ mod tests {
         );
         assert!(serve(&["--git-max-concurrent", "0"]).is_err());
         assert!(serve(&["--git-timeout", "0"]).is_err());
+    }
+
+    #[test]
+    fn cli_unpack_limits() {
+        let serve = ["crates-registry", "serve", "--root-registry", "/tmp/r"];
+        let unpack = [
+            "crates-registry",
+            "unpack",
+            "--packed-file",
+            "p.tar",
+            "--root-registry",
+            "/tmp/r",
+        ];
+        for command in [&serve[..], &unpack[..]] {
+            let parse = |extra: &[&str]| {
+                Cli::try_parse_from(command.iter().chain(extra)).map(|cli| match cli.command {
+                    Commands::Serve(a) => a.unpack_limits.limits(),
+                    Commands::Unpack(a) => a.unpack_limits.limits(),
+                    _ => panic!("expected serve or unpack"),
+                })
+            };
+
+            // Only meaningful if the env vars aren't set in the test
+            // environment.
+            if std::env::var_os("REGISTRY_MAX_UNPACKED_SIZE").is_none()
+                && std::env::var_os("REGISTRY_MAX_UNPACKED_ENTRY_SIZE").is_none()
+            {
+                assert_eq!(parse(&[]).unwrap(), UnpackLimits::default());
+            }
+            assert_eq!(
+                parse(&[
+                    "--max-unpacked-size",
+                    "4096",
+                    "--max-unpacked-entry-size",
+                    "1024",
+                ])
+                .unwrap(),
+                UnpackLimits {
+                    max_total_bytes: 4096,
+                    max_entry_bytes: 1024,
+                }
+            );
+            assert!(parse(&["--max-unpacked-size", "0"]).is_err());
+            assert!(parse(&["--max-unpacked-entry-size", "0"]).is_err());
+        }
     }
 
     #[test]

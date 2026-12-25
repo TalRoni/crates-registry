@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 
 use clap::Parser;
 use crates_registry::{
-    download_platform_list, pack, serve_with_limits_and_shutdown, shutdown_signal, unpack, Cli,
-    Commands,
+    download_platform_list, pack, serve_with_limits_and_shutdown, shutdown_signal,
+    unpack_with_limits, Cli, Commands,
 };
 
 use itertools::Itertools;
@@ -68,6 +68,7 @@ async fn run() -> Result<()> {
                 tls,
                 git_limits,
                 connection_limits,
+                serve_args.unpack_limits.limits(),
                 shutdown,
                 Duration::from_secs(serve_args.shutdown_timeout),
             )
@@ -83,7 +84,12 @@ async fn run() -> Result<()> {
             )
         }
         Commands::Unpack(unpack_args) => {
-            unpack(&unpack_args.packed_file, &unpack_args.root_registry).await?
+            unpack_with_limits(
+                &unpack_args.packed_file,
+                &unpack_args.root_registry,
+                unpack_args.unpack_limits.limits(),
+            )
+            .await?
         }
     };
     Ok(())
