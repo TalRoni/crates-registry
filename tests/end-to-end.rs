@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 
 use crates_registry::{
     load_or_generate_token, serve, serve_with_git_limits, serve_with_limits_and_shutdown, unpack,
-    ConnectionLimits, GitBackendLimits, PublicUrl,
+    ConnectionLimits, GitBackendLimits, PublicUrl, UnpackLimits,
 };
 
 const REGISTRY: &str = "e2e-test-registry";
@@ -696,6 +696,69 @@ async fn load_pack_file_rejects_corrupt_pack() {
     let response = put(intact).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(std::fs::read(reg_root.path().join(init)).unwrap(), good);
+}
+
+/// The limits given to the server apply to `PUT /api/load-pack-file`: a pack
+/// over them gets a 400 naming the option, leaves nothing behind, and the
+/// server keeps accepting packs within them (issue #82).
+#[tokio::test]
+async fn load_pack_file_enforces_unpack_limits() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempdir().unwrap();
+    let path = root.path().to_owned();
+    let listener = get_listener_in_available_port().await;
+    let addr = listener.local_addr().unwrap();
+    let token_file = path.join("token.txt");
+    let token = load_or_generate_token(&token_file).unwrap();
+    let _handle = spawn(async move {
+        serve_with_limits_and_shutdown(
+            &path,
+            listener,
+            addr,
+            &token_file,
+            None,
+            GitBackendLimits::default(),
+            ConnectionLimits::default(),
+            UnpackLimits {
+                max_total_bytes: 2000,
+                max_entry_bytes: 1000,
+            },
+            std::future::pending(),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+    });
+
+    let put = |size: usize| {
+        let data = vec![b'a'; size];
+        let sha = format!("{:x}  a.bin\n", Sha256::digest(&data));
+        reqwest::Client::new()
+            .put(format!("http://{addr}/api/load-pack-file"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/x-tar")
+            .body(pack_tar(&[
+                ("dist/a.bin.sha256", sha.as_bytes()),
+                ("dist/a.bin", &data),
+            ]))
+            .send()
+    };
+
+    let response = put(1001).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("--max-unpacked-entry-size"), "{body}");
+    assert!(!root.path().join("dist").exists());
+    let leftovers = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(".unpack-staging-"))
+        .count();
+    assert_eq!(leftovers, 0);
+
+    assert_eq!(put(1000).await.unwrap().status(), StatusCode::OK);
+    assert!(root.path().join("dist/a.bin").is_file());
 }
 
 /// Read the `yanked` flag of `name`@`vers` from the registry's index.
@@ -1461,6 +1524,7 @@ async fn serve_registry_with_limits(
             None,
             GitBackendLimits::default(),
             limits,
+            UnpackLimits::default(),
             std::future::pending(),
             std::time::Duration::from_secs(1),
         )

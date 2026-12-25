@@ -21,6 +21,8 @@ pub use cli::Commands;
 pub use git_backend::GitBackendLimits;
 pub use pack::pack;
 pub use pack::unpack;
+pub use pack::unpack_with_limits;
+pub use pack::UnpackLimits;
 pub use public_url::PublicUrl;
 pub use rustup::download_platform_list;
 pub use serve::serve;

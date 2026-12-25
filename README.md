@@ -84,6 +84,17 @@ duplicates or overwrites a version. A version that exists with a *different* che
 differs in case or `-`/`_` from an existing one, rejects the whole pack. A pack that adds nothing new is rejected
 with an "already exist" error.
 
+**Size limits:** by default a pack may unpack to at most 2 GiB in total, and any single file in it to at most 512 MiB.
+Sparse entries count at their expanded size. A pack over a limit is rejected as a whole and the registry stays
+untouched. The default fits the latest stable and nightly toolchains for one platform (about 1 GiB for x86_64 Linux).
+Packs with several toolchains for several platforms can be larger, and a toolchain for all platforms (`pack` without
+`--platforms`) always is. Pass `--max-unpacked-size` (in bytes) for them, e.g. `4294967296` for 4 GiB.
+`--max-unpacked-entry-size` is the limit for a single file and rarely needs raising. Both options (or the
+environment variables `REGISTRY_MAX_UNPACKED_SIZE` and `REGISTRY_MAX_UNPACKED_ENTRY_SIZE`) also exist for `serve`, where they
+apply to `PUT /api/load-pack-file` and the UI page. The UI only reports that the upload failed; the server's response names the
+limit. An upload to the server is also limited to 1 GiB; use the `unpack` command for larger pack files. Packs
+containing symbolic or hard links are rejected (`pack` never writes them).
+
 **Unpacking into a live server:** the supported way to load a pack into a running server is `PUT
 /api/load-pack-file` (or the UI page above), which goes through the server's own locks. Running the `unpack`
 command on the same root as a live `serve` is also safe: both take cross-process file locks (`flock`) on
