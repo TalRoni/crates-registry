@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -52,6 +52,7 @@ pub async fn pack(pack_args: PackArgs) -> Result<()> {
         pack_args.pack_file.display()
     );
 
+    remove_failed_downloads(root_registry.path())?;
     let tar_file = File::create(&pack_args.pack_file)?;
     // let enc = GzEncoder::new(tar_gz, Compression::none());
     let mut tar = tar::Builder::new(tar_file);
@@ -189,18 +190,69 @@ fn is_channel_manifest(rel: &Path) -> bool {
 }
 
 /// Files that legitimately carry no checksum, so a missing one isn't an
-/// error (they're still verified if a `.sha256` is present):
-///
-/// * `rustup/release-stable.toml`: upstream publishes no checksum for it,
-///   so `pack` can't ship one;
-/// * download leftovers that `pack` may write next to an artifact when a
-///   download 404s or fails (`*.notfound`, `*.part`, `*.badsha256`).
-///   They aren't served to clients.
+/// error (they're still verified if a `.sha256` is present). Only
+/// `rustup/release-stable.toml`: upstream publishes no checksum for it, so
+/// `pack` can't ship one.
 fn checksum_optional(rel: &Path) -> bool {
     rel == Path::new("rustup/release-stable.toml")
-        || rel.to_str().is_some_and(|s| {
-            s.ends_with(".notfound") || s.ends_with(".part") || s.ends_with(".badsha256")
-        })
+}
+
+/// Suffix of the marker a download leaves when upstream returned 403/404.
+const NOTFOUND_SUFFIX: &str = ".notfound";
+
+/// Files that a download may leave next to (or instead of) an artifact:
+/// `*.notfound`, `*.part` and `*.badsha256`, and a `.sha256` of one of them
+/// (a channel manifest is downloaded as `<manifest>.part` with a
+/// `<manifest>.part.sha256`). They are never unpacked into the registry,
+/// which would serve them to clients (#89).
+fn is_download_leftover(rel: &Path) -> bool {
+    rel.to_str().is_some_and(|s| {
+        let s = s.strip_suffix(SHA256_SUFFIX).unwrap_or(s);
+        [NOTFOUND_SUFFIX, ".part", ".badsha256"]
+            .iter()
+            .any(|suffix| s.ends_with(suffix))
+    })
+}
+
+/// The file a `<file>.notfound` marker stands for.
+fn notfound_target(rel: &Path) -> Option<PathBuf> {
+    rel.to_str()?
+        .strip_suffix(NOTFOUND_SUFFIX)
+        .map(PathBuf::from)
+}
+
+/// Remove the leftovers of failed downloads from the directory about to be
+/// packed. `*.notfound` markers stay: they tell `unpack` that a file listed
+/// in the history is missing upstream and not from the pack.
+fn remove_failed_downloads(dir: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    staged_files(dir, dir, &mut files)?;
+    for rel in files {
+        if !is_crates_pack_path(&rel)
+            && is_download_leftover(&rel)
+            && notfound_target(&rel).is_none()
+        {
+            fs::remove_file(dir.join(rel))?;
+        }
+    }
+    Ok(())
+}
+
+/// Name of the file in the registry root that records which files were
+/// missing upstream, according to the `.notfound` markers of the packs
+/// unpacked so far (a JSON array of registry paths). The markers themselves
+/// aren't unpacked, but a later pack may list the same files in its history
+/// without shipping the markers again (#89).
+const NOTFOUND_RECORD_FILE: &str = ".unpack-notfound.json";
+
+fn read_notfound_record(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    let path = root.join(NOTFOUND_RECORD_FILE);
+    match fs::read_to_string(&path) {
+        Ok(data) => serde_json::from_str(&data)
+            .with_context(|| format!("invalid record of missing files {}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e).with_context(|| format!("failed to read {}", path.display())),
+    }
 }
 
 /// SHA-256 of a file as lowercase hex, hashed in chunks so multi-GB
@@ -296,11 +348,19 @@ fn manifest_hashes(contents: &str) -> Vec<(PathBuf, String)> {
 ///   `.sha256` file whose artifact is missing from the pack.
 /// * Every file listed in an incoming `mirror-*-history.toml` must be in
 ///   the pack or already in `root`, which catches packs truncated at a tar
-///   entry boundary (those extract without error).
+///   entry boundary (those extract without error). Files in `notfound` are
+///   known to be missing upstream and accepted as well.
+///
+/// `files` must not contain download leftovers ([`is_download_leftover`]).
 ///
 /// All problems are collected (as `(path, message)`) so the error names
 /// every bad file.
-fn checksum_problems(staging: &Path, root: &Path, files: &[PathBuf]) -> Vec<(PathBuf, String)> {
+fn checksum_problems(
+    staging: &Path,
+    root: &Path,
+    files: &[PathBuf],
+    notfound: &BTreeSet<PathBuf>,
+) -> Vec<(PathBuf, String)> {
     let staged: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
     let artifacts: Vec<&Path> = files
         .iter()
@@ -424,8 +484,9 @@ fn checksum_problems(staging: &Path, root: &Path, files: &[PathBuf]) -> Vec<(Pat
 
     // 4. A pack cut off at a tar entry boundary extracts without error but
     //    is missing whole files. Every file a history lists must be in the
-    //    pack or already in the registry (a `.notfound` marker means
-    //    upstream didn't have it when packing).
+    //    pack or already in the registry, unless upstream didn't have it
+    //    when packing. Registries unpacked into before #89 hold the
+    //    `.notfound` marker for that instead of a record.
     for hist in files.iter().filter(|rel| is_history_file(rel)) {
         let history = match read_history(&staging.join(hist)) {
             Ok(h) => h,
@@ -449,11 +510,10 @@ fn checksum_problems(staging: &Path, root: &Path, files: &[PathBuf]) -> Vec<(Pat
                 ));
                 continue;
             }
-            let notfound = with_suffix(rel, ".notfound");
             let present = staged.contains(rel)
-                || staged.contains(notfound.as_path())
+                || notfound.contains(rel)
                 || root.join(rel).is_file()
-                || root.join(&notfound).is_file();
+                || root.join(with_suffix(rel, NOTFOUND_SUFFIX)).is_file();
             if !present {
                 problems.push((
                     rel.to_path_buf(),
@@ -722,6 +782,8 @@ struct StagedPack {
     files: Vec<PathBuf>,
     /// Verified crates from `crates-pack/`.
     crates: Vec<PackedCrate>,
+    /// Files the pack has a `.notfound` marker for.
+    notfound: BTreeSet<PathBuf>,
 }
 
 /// Extract the pack into `staging` entry by entry, enforcing `limits` (#82).
@@ -805,7 +867,9 @@ fn make_accessible(_staging: &Path, _rel: &Path) -> Result<()> {
 ///   manifest that lists it, and every packed crate against the `cksum`
 ///   of its index entry; a corrupt, truncated or unchecksummed file
 ///   rejects the whole pack with a [`CorruptPack`] error naming every bad
-///   file (#61, #63).
+///   file (#61, #63);
+/// * download leftovers ([`is_download_leftover`]) are dropped from
+///   staging, so nothing after this sees them (#89).
 fn stage_and_verify(
     packed_file: &Path,
     root_registry: &Path,
@@ -829,17 +893,44 @@ fn stage_and_verify(
     }
     let (crate_files, files): (Vec<PathBuf>, Vec<PathBuf>) =
         files.into_iter().partition(|rel| is_crates_pack_path(rel));
-    let mut problems = checksum_problems(staging.path(), root_registry, &files);
+    let (leftovers, files): (Vec<PathBuf>, Vec<PathBuf>) =
+        files.into_iter().partition(|rel| is_download_leftover(rel));
+    let notfound: BTreeSet<PathBuf> = leftovers
+        .iter()
+        .filter_map(|rel| notfound_target(rel))
+        .collect();
+    let mut known_notfound = read_notfound_record(root_registry)?;
+    known_notfound.extend(notfound.iter().cloned());
+    let mut problems = checksum_problems(staging.path(), root_registry, &files, &known_notfound);
     let (crates, crate_problems) = verify_crates(staging.path(), &crate_files);
     problems.extend(crate_problems);
     if !problems.is_empty() {
         problems.sort();
         return Err(CorruptPack(problems.into_iter().map(|(_, msg)| msg).collect()).into());
     }
+    // Removed and not just left out of `files`: `commit_tree` may move a
+    // whole staged directory at once. Directories left empty go too: they
+    // aren't checked against the registry, as no planned file is in them.
+    for rel in &leftovers {
+        fs::remove_file(staging.path().join(rel))?;
+        for dir in rel.ancestors().skip(1) {
+            // Fails if the directory isn't empty.
+            if dir.as_os_str().is_empty() || fs::remove_dir(staging.path().join(dir)).is_err() {
+                break;
+            }
+        }
+    }
+    if !leftovers.is_empty() {
+        info!(
+            "Skipped {} download leftover(s) in the pack file (*.part, *.notfound, *.badsha256)",
+            leftovers.len()
+        );
+    }
     Ok(StagedPack {
         staging,
         files,
         crates,
+        notfound,
     })
 }
 
@@ -847,6 +938,8 @@ fn stage_and_verify(
 struct ToolchainPlan {
     plan: HashMap<PathBuf, FileAction>,
     merged_histories: Vec<(PathBuf, String)>,
+    /// New contents of [`NOTFOUND_RECORD_FILE`], if it changes.
+    notfound_record: Option<String>,
     /// New immutable version files plus new history entries.
     new_items: usize,
 }
@@ -905,9 +998,19 @@ fn plan_toolchain(staged: &StagedPack, root_registry: &Path) -> Result<Toolchain
         new_history_entries += merge_history(&mut existing, incoming);
         merged_histories.push((dest, toml::to_string_pretty(&existing)?));
     }
+
+    let mut record = read_notfound_record(root_registry)?;
+    let recorded = record.len();
+    record.extend(staged.notfound.iter().cloned());
+    let notfound_record = if record.len() > recorded {
+        Some(serde_json::to_string_pretty(&record)?)
+    } else {
+        None
+    };
     Ok(ToolchainPlan {
         plan,
         merged_histories,
+        notfound_record,
         new_items: new_version_files + new_history_entries,
     })
 }
@@ -915,13 +1018,14 @@ fn plan_toolchain(staged: &StagedPack, root_registry: &Path) -> Result<Toolchain
 /// Move the planned toolchain files into the registry (blocking). Commits
 /// in three passes so readers never see a reference to a file that isn't
 /// there yet: (1) immutable version files, (2) "latest" pointer files
-/// (sorted, so each manifest's `.sha256` follows it immediately), (3)
-/// history files. `crates-pack/` is left alone; its crates were merged
-/// separately.
+/// (sorted, so each manifest's `.sha256` follows it immediately), (3) the
+/// record of files missing upstream and the history files. `crates-pack/`
+/// is left alone; its crates were merged separately.
 fn commit_toolchain(staging: &Path, root_registry: &Path, plan: ToolchainPlan) -> Result<()> {
     let ToolchainPlan {
         plan,
         merged_histories,
+        notfound_record,
         ..
     } = plan;
     for entry in fs::read_dir(staging)? {
@@ -945,6 +1049,9 @@ fn commit_toolchain(staging: &Path, root_registry: &Path, plan: ToolchainPlan) -
             fs::create_dir_all(parent)?;
         }
         move_file(&staging.join(rel), &dst)?;
+    }
+    if let Some(contents) = notfound_record {
+        write_atomic(&root_registry.join(NOTFOUND_RECORD_FILE), &contents)?;
     }
     for (dest, contents) in merged_histories {
         write_atomic(&dest, &contents)?;
@@ -2111,6 +2218,219 @@ mod tests {
         );
         unpack(&pack, root.path()).await.unwrap();
         assert!(root.path().join(ARM).exists());
+    }
+
+    // ---- Regression tests for issue #89 (download leftovers) ----
+
+    const RUSTC: &str = "dist/2023-06-01/rustc-1.70.0-x86_64-unknown-linux-gnu.tar.xz";
+
+    /// Every file under `root` that is a download leftover.
+    fn leftovers_in(root: &Path) -> Vec<PathBuf> {
+        snapshot(root)
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .filter(|rel| {
+                let name = rel.to_str().unwrap().trim_end_matches(".sha256");
+                [".part", ".notfound", ".badsha256"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+            })
+            .collect()
+    }
+
+    /// Leftovers of each kind, next to an artifact, in a directory of their
+    /// own and in the pointer area, all with `content`.
+    fn push_leftovers(files: &mut Vec<(String, String)>, content: &str) {
+        for rel in [
+            format!("{X86}.part"),
+            format!("{X86}.badsha256"),
+            format!("{ARM}.notfound"),
+            "dist/2023-07-13/only-leftovers.tar.xz.part".into(),
+            "dist/channel-rust-1.71.0.toml.part".into(),
+            // Not a valid checksum, which doesn't matter for a leftover.
+            "dist/channel-rust-1.71.0.toml.part.sha256".into(),
+            "rustup/dist/x86_64-unknown-linux-gnu/rustup-init.part".into(),
+        ] {
+            files.push((rel, content.into()));
+        }
+    }
+
+    #[test]
+    fn download_leftover_classification() {
+        for rel in [
+            "dist/a.tar.xz.part",
+            "dist/a.tar.xz.notfound",
+            "dist/a.tar.xz.badsha256",
+            "dist/a.toml.part.sha256",
+            "dist/a.toml.part.part",
+        ] {
+            assert!(is_download_leftover(Path::new(rel)), "{rel}");
+        }
+        for rel in [X86, MANIFEST, HISTORY, "dist/a.sha256", "dist/x.part/a"] {
+            assert!(!is_download_leftover(Path::new(rel)), "{rel}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_leftovers_are_not_unpacked() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        // Into an empty registry, where whole directories are moved.
+        let pack = realistic_pack(work.path(), "a", |f| push_leftovers(f, "one"));
+        unpack(&pack, root.path()).await.unwrap();
+        assert_eq!(leftovers_in(root.path()), Vec::<PathBuf>::new());
+        assert!(root.path().join(X86).is_file());
+
+        // And into an existing one, where files are moved one by one.
+        let mut files = vec![
+            (HISTORY.to_string(), history_for(&[ARM])),
+            (ARM.into(), "arm cargo".into()),
+            (format!("{ARM}.sha256"), sha256_line(b"arm cargo", "arm")),
+        ];
+        push_leftovers(&mut files, "two");
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(k, c)| (k.as_str(), c.clone())).collect();
+        unpack(&make_raw_pack(work.path(), "b", &refs), root.path())
+            .await
+            .unwrap();
+        assert_eq!(leftovers_in(root.path()), Vec::<PathBuf>::new());
+        assert!(root.path().join(ARM).is_file());
+    }
+
+    /// Leftovers unpacked before #89 are still in the registry and may
+    /// differ from the ones in a later pack.
+    #[tokio::test]
+    async fn differing_leftover_in_registry_does_not_reject_the_pack() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let mut old = Vec::new();
+        push_leftovers(&mut old, "old");
+        for (rel, content) in &old {
+            let path = root.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+
+        let pack = realistic_pack(work.path(), "a", |f| push_leftovers(f, "new"));
+        unpack(&pack, root.path()).await.unwrap();
+        assert!(root.path().join(X86).is_file());
+        for (rel, _) in &old {
+            assert_eq!(fs::read_to_string(root.path().join(rel)).unwrap(), "old");
+        }
+    }
+
+    /// A directory that only held leftovers is dropped with them. It must
+    /// not be created, nor fail the commit halfway where the registry has a
+    /// file of that name.
+    #[tokio::test]
+    async fn directories_with_only_leftovers_are_not_unpacked() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("dist")).unwrap();
+        fs::write(root.path().join("dist/taken"), "file").unwrap();
+        let pack = realistic_pack(work.path(), "a", |f| {
+            f.push(("dist/taken/sub/x.part".into(), "x".into()));
+            f.push(("dist/2020-01-01/sub/y.notfound".into(), "y".into()));
+        });
+        unpack(&pack, root.path()).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(root.path().join("dist/taken")).unwrap(),
+            "file"
+        );
+        assert!(!root.path().join("dist/2020-01-01").exists());
+        assert!(root.path().join(X86).is_file());
+        assert!(root.path().join(HISTORY).is_file());
+    }
+
+    /// A history entry whose only trace is a `.notfound` marker is accepted
+    /// in the pack with the marker and in later ones without it, but an
+    /// entry that never had a marker is still reported as missing.
+    #[tokio::test]
+    async fn notfound_marker_is_remembered_for_later_packs() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let first = realistic_pack(work.path(), "first", |f| {
+            set(f, HISTORY, &history_for(&[X86, SRC, MANIFEST, RUSTC]));
+        });
+        unpack(&first, root.path()).await.unwrap();
+        assert_eq!(leftovers_in(root.path()), Vec::<PathBuf>::new());
+
+        let never_seen = "dist/2023-06-01/clippy-1.70.0-x86_64-unknown-linux-gnu.tar.xz";
+        let before = snapshot(root.path());
+        let truncated = make_pack(
+            work.path(),
+            "truncated",
+            &[
+                (ARM, "arm cargo".into()),
+                (HISTORY, history_for(&[ARM, RUSTC, never_seen])),
+            ],
+        );
+        let err = unpack(&truncated, root.path()).await.unwrap_err();
+        let corrupt = err.downcast::<CorruptPack>().unwrap();
+        assert_eq!(corrupt.0.len(), 1, "{corrupt}");
+        assert!(corrupt.0[0].starts_with(never_seen), "{corrupt}");
+        assert_eq!(snapshot(root.path()), before);
+
+        let later = make_pack(
+            work.path(),
+            "later",
+            &[
+                (ARM, "arm cargo".into()),
+                (HISTORY, history_for(&[ARM, RUSTC])),
+            ],
+        );
+        unpack(&later, root.path()).await.unwrap();
+        assert!(history_files(root.path()).contains(&RUSTC.to_string()));
+    }
+
+    /// Registries unpacked into before #89 have the marker itself.
+    #[tokio::test]
+    async fn notfound_marker_in_registry_is_still_accepted() {
+        let work = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let marker = root.path().join(format!("{RUSTC}.notfound"));
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(marker, "Server returned 404").unwrap();
+        let pack = make_pack(
+            work.path(),
+            "a",
+            &[
+                (ARM, "arm cargo".into()),
+                (HISTORY, history_for(&[ARM, RUSTC])),
+            ],
+        );
+        unpack(&pack, root.path()).await.unwrap();
+    }
+
+    /// Other leftovers don't stand in for a missing file.
+    #[tokio::test]
+    async fn part_file_does_not_satisfy_the_history() {
+        let work = TempDir::new().unwrap();
+        let pack = realistic_pack(work.path(), "a", |f| {
+            f.retain(|(k, _)| k != SRC);
+            f.push((format!("{SRC}.part"), "rust-".into()));
+        });
+        let corrupt = assert_rejected_atomically(&pack).await;
+        assert_eq!(corrupt.0.len(), 1, "{corrupt}");
+        assert!(corrupt.0[0].starts_with(SRC), "{corrupt}");
+    }
+
+    #[test]
+    fn failed_downloads_are_not_packed() {
+        let dir = TempDir::new().unwrap();
+        let mut files = vec![(X86.to_string(), "x86 cargo".to_string())];
+        push_leftovers(&mut files, "x");
+        for (rel, content) in &files {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        remove_failed_downloads(dir.path()).unwrap();
+        let left: Vec<PathBuf> = snapshot(dir.path()).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            left,
+            [PathBuf::from(format!("{ARM}.notfound")), PathBuf::from(X86)]
+        );
     }
 
     #[test]
