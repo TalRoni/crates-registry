@@ -1,0 +1,29 @@
+name: Author check
+
+# Passes only for pull requests from a branch in this repository, opened by the repository owner or
+# Dependabot. pull_request_target runs the version of this file on the base branch, so a pull request
+# cannot change its own check. Never check out or run code of the pull request here.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  author-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check who opened the pull request
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "The branch is not in this repository."; exit 1
+          fi
+          case "$AUTHOR" in
+            "$OWNER" | "dependabot[bot]") echo "Trusted author." ;;
+            *) echo "Pull requests are accepted only from the owner."; exit 1 ;;
+          esac
