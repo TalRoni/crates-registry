@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: cron
+      cronjob: "0 5 20 * *" # 20th, ahead of the release on the 1st
+      timezone: Europe/Berlin
+    allow:
+      - dependency-type: all
+    groups:
+      compatible:
+        patterns: ["*"]
+        update-types: [minor, patch]
