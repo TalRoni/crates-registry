@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -31,6 +32,8 @@ use sha2::Sha256;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::from_slice;
+
+use tokio::sync::Semaphore;
 
 use tracing::warn;
 
@@ -302,14 +305,30 @@ const MAX_CRATE_UNPACKED_SIZE: u64 = 512 * 1024 * 1024;
 /// rest of the archive) is read into memory to be parsed.
 const MAX_CRATE_MANIFEST_SIZE: u64 = 10 * 1024 * 1024;
 
+/// Upper bound on the number of bytes read to get from the end of one
+/// entry's contents to the start of the next one's. Besides the headers,
+/// that is the entry's GNU long name, GNU long link and local pax data,
+/// which `tar` reads into memory before handing out the entry (see issue
+/// #92). Paths are at most a few KiB long, so this is plenty.
+const MAX_ENTRY_METADATA_SIZE: u64 = 64 * 1024;
+
+/// Validating a crate takes CPU time and memory (parsing a large
+/// `Cargo.toml` can take many times its size), so only this many
+/// validations run at a time; further publishes wait (see issue #92).
+const MAX_CONCURRENT_VALIDATIONS: usize = 4;
+
+static VALIDATION_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_VALIDATIONS);
+
 /// A `Read` adapter failing once more than `remaining` bytes have been
-/// read through it.
-struct LimitedReader<R> {
+/// read through it, or more than `metadata_budget` bytes since that was
+/// last set (`None`: no such limit).
+struct LimitedReader<'a, R> {
     inner: R,
     remaining: u64,
+    metadata_budget: &'a Cell<Option<u64>>,
 }
 
-impl<R: std::io::Read> std::io::Read for LimitedReader<R> {
+impl<R: std::io::Read> std::io::Read for LimitedReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         // Allow reading one byte past the limit so that "exactly at the
         // limit" and "over the limit" can be told apart.
@@ -321,6 +340,15 @@ impl<R: std::io::Read> std::io::Read for LimitedReader<R> {
             ));
         }
         self.remaining -= n as u64;
+        if let Some(budget) = self.metadata_budget.get() {
+            let budget = budget.checked_sub(n as u64).ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "the metadata (long name, long link or pax headers) of an entry exceeds {} bytes",
+                    MAX_ENTRY_METADATA_SIZE
+                ))
+            })?;
+            self.metadata_budget.set(Some(budget));
+        }
         Ok(n)
     }
 }
@@ -347,9 +375,11 @@ fn validate_crate_tarball_with_limit(
     let prefix = PathBuf::from(format!("{}-{}", name, vers));
     let manifest_path = prefix.join("Cargo.toml");
     let decoder = flate2::bufread::GzDecoder::new(data);
+    let metadata_budget = Cell::new(None);
     let mut archive = tar::Archive::new(LimitedReader {
         inner: decoder,
         remaining: max_unpacked_size,
+        metadata_budget: &metadata_budget,
     });
 
     let invalid = "crate file is not a valid gzip-compressed tar archive";
@@ -358,13 +388,21 @@ fn validate_crate_tarball_with_limit(
     // to the decompressed byte count, which alone does not cover data
     // `tar` synthesizes itself (e.g. holes of sparse entries).
     let mut total_size = 0u64;
-    for entry in archive.entries().context(invalid)? {
+    let mut entries = archive.entries().context(invalid)?;
+    loop {
+        // Every iteration below reads its entry to the end, so advancing
+        // to the next one only reads padding, headers and metadata.
+        metadata_budget.set(Some(MAX_ENTRY_METADATA_SIZE));
+        let entry = entries.next();
+        metadata_budget.set(None);
+        let Some(entry) = entry else { break };
         let mut entry = entry.context(invalid)?;
         let entry_type = entry.header().entry_type();
         // pax global headers carry no file; tools like `git archive` emit
         // them, and they have no meaningful path. (GNU long names and
         // local pax headers are consumed by `tar` itself.)
         if entry_type == tar::EntryType::XGlobalHeader {
+            std::io::copy(&mut entry, &mut std::io::sink()).context(invalid)?;
             continue;
         }
         let path = entry
@@ -687,10 +725,15 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
     {
         let data = data.clone();
         let (name, vers) = (crate_name.clone(), crate_vers.clone());
-        tokio::task::spawn_blocking(move || validate_crate_tarball(&data, &name, &vers))
-            .await
-            .context("crate validation task failed")?
-            .context("invalid crate file")?;
+        let permit = VALIDATION_PERMITS.acquire().await?;
+        tokio::task::spawn_blocking(move || {
+            // Held until the work is done, even if the client disconnects.
+            let _permit = permit;
+            validate_crate_tarball(&data, &name, &vers)
+        })
+        .await
+        .context("crate validation task failed")?
+        .context("invalid crate file")?;
     }
 
     let entry = Entry::from((metadata, data.deref()));
@@ -4154,6 +4197,126 @@ mod tests {
         let data = test_support::tarball(&[("big-1.0.0/Cargo.toml".to_string(), &manifest)]);
         let err = validate_crate_tarball(&data, "big", "1.0.0").unwrap_err();
         assert!(err.to_string().contains("is too large"), "{:#}", err);
+    }
+
+    // Regression tests for issue #92: `tar` reads long names, long links
+    // and local pax headers into memory, so their size must be bounded.
+
+    const META_MANIFEST: &[u8] = b"[package]\nname = \"meta\"\nversion = \"1.0.0\"\n";
+
+    /// A crate `meta`@`1.0.0` with an entry of type `metadata_type` holding
+    /// `metadata` in front of its last file.
+    fn tarball_with_metadata(metadata_type: tar::EntryType, metadata: &[u8]) -> Vec<u8> {
+        custom_tarball(&[
+            (
+                "meta-1.0.0/Cargo.toml",
+                tar::EntryType::Regular,
+                META_MANIFEST,
+                META_MANIFEST.len() as u64,
+            ),
+            ("metadata", metadata_type, metadata, metadata.len() as u64),
+            ("meta-1.0.0/a", tar::EntryType::Regular, b"x", 1),
+        ])
+    }
+
+    /// Metadata of (at least) `len` bytes that is valid for the given type.
+    fn entry_metadata(metadata_type: tar::EntryType, len: usize) -> Vec<u8> {
+        if metadata_type == tar::EntryType::XHeader {
+            // "<record length> <key>=<value>\n"; pad the length to 10 digits.
+            let value = "x".repeat(len);
+            let record_len = 10 + " comment=".len() + value.len() + 1;
+            format!("{:010} comment={}\n", record_len, value).into_bytes()
+        } else {
+            format!("meta-1.0.0/{}", "x".repeat(len)).into_bytes()
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_entry_metadata_is_rejected() {
+        for metadata_type in [
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+            tar::EntryType::XHeader,
+        ] {
+            let small = entry_metadata(metadata_type, 8 * 1024);
+            let data = tarball_with_metadata(metadata_type, &small);
+            validate_crate_tarball(&data, "meta", "1.0.0").unwrap();
+
+            for len in [MAX_ENTRY_METADATA_SIZE as usize, 4 * 1024 * 1024] {
+                let big = entry_metadata(metadata_type, len);
+                let data = tarball_with_metadata(metadata_type, &big);
+                let chain = assert_publish_rejected("meta", "1.0.0", &data).await;
+                assert!(
+                    chain.contains("of an entry exceeds 65536 bytes"),
+                    "{:?}: {}",
+                    metadata_type,
+                    chain
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn crate_with_long_path_is_accepted() {
+        let path = format!("meta-1.0.0/src/{}/{}.rs", "d".repeat(120), "f".repeat(120));
+        let data = test_support::tarball(&[
+            ("meta-1.0.0/Cargo.toml".to_string(), META_MANIFEST),
+            (path, b"x"),
+        ]);
+        let registry = Registry::new().await;
+        let body = raw_publish_body(&test_support::metadata("meta", "1.0.0"), &data);
+        publish_crate(body, registry.index.clone(), &registry.crates)
+            .await
+            .unwrap();
+        assert_eq!(registry.versions("meta"), vec!["1.0.0".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn crate_with_leading_pax_global_header_is_accepted() {
+        // The second one is larger than the metadata limit, which does not
+        // apply as global headers are not read into memory.
+        for len in [40, 2 * MAX_ENTRY_METADATA_SIZE as usize] {
+            let global = entry_metadata(tar::EntryType::XHeader, len);
+            let data = custom_tarball(&[
+                (
+                    "pax_global_header",
+                    tar::EntryType::XGlobalHeader,
+                    &global,
+                    global.len() as u64,
+                ),
+                (
+                    "meta-1.0.0/Cargo.toml",
+                    tar::EntryType::Regular,
+                    META_MANIFEST,
+                    META_MANIFEST.len() as u64,
+                ),
+            ]);
+            let registry = Registry::new().await;
+            let body = raw_publish_body(&test_support::metadata("meta", "1.0.0"), &data);
+            publish_crate(body, registry.index.clone(), &registry.crates)
+                .await
+                .unwrap();
+            assert_eq!(registry.versions("meta"), vec!["1.0.0".to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_validations_are_bounded() {
+        let registry = Registry::new().await;
+        let permits = VALIDATION_PERMITS
+            .acquire_many(MAX_CONCURRENT_VALIDATIONS as u32)
+            .await
+            .unwrap();
+        let publish = registry.publish("queued", "1.0.0", b"x");
+        tokio::pin!(publish);
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut publish)
+            .await
+            .expect_err("publish must wait for a validation permit");
+        assert!(!registry.index_file("queued").exists());
+
+        drop(permits);
+        publish.await.unwrap();
+        assert_eq!(registry.versions("queued"), vec!["1.0.0".to_string()]);
     }
 
     #[test]
