@@ -904,6 +904,120 @@ async fn cargo_yank_and_undo() {
     assert!(index_is_clean(reg_root.path()));
 }
 
+/// `cargo search` works against the server over both index protocols,
+/// needs no valid token and does not show yanked versions (#3).
+#[tokio::test]
+async fn cargo_search() {
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+
+    let src_root = tempdir().unwrap();
+    let src_root = src_root.path();
+    let home = setup_cargo_home(src_root, Locator::Socket(addr), &token).unwrap();
+
+    let my_lib = src_root.join("my-lib");
+    cargo_init(&home, ["--lib", my_lib.to_str().unwrap()])
+        .await
+        .unwrap();
+    let manifest = my_lib.join("Cargo.toml");
+    for version in ["0.9.0", "0.10.0"] {
+        let contents = std::fs::read_to_string(&manifest).unwrap();
+        let contents = contents
+            .lines()
+            .map(|line| match line.starts_with("version = ") {
+                true => format!("version = \"{version}\"\n"),
+                false => format!("{line}\n"),
+            })
+            .collect::<String>();
+        std::fs::write(&manifest, contents).unwrap();
+        // `--locked` needs an up-to-date lock file.
+        let _ = std::fs::remove_file(my_lib.join("Cargo.lock"));
+        cargo(
+            &home,
+            [
+                "generate-lockfile",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+        cargo_publish(&home, ["--manifest-path", manifest.to_str().unwrap()])
+            .await
+            .unwrap();
+    }
+
+    let sparse_root = src_root.join("sparse");
+    create_dir(&sparse_root).unwrap();
+    let sparse_home =
+        setup_cargo_home(&sparse_root, Locator::Sparse(addr), "not-the-real-token").unwrap();
+
+    async fn search(home: &Path, words: &'static [&'static str]) -> String {
+        let mut command = Command::new("cargo");
+        command
+            .env("CARGO_HOME", home)
+            .args(["search", "--registry", REGISTRY])
+            .args(words);
+        let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    for home in [&home, &sparse_home] {
+        for words in [&["MY_lib"][..], &["lib", "my"], &[]] {
+            let output = search(home, words).await;
+            assert!(
+                output.contains("my-lib = \"0.10.0\""),
+                "{words:?}: {output}"
+            );
+        }
+        assert_eq!(search(home, &["no-such-crate"]).await.trim(), "");
+    }
+
+    let yank = ["yank", "my-lib", "--version", "0.10.0", "--registry"];
+    cargo(&home, yank.into_iter().chain([REGISTRY]))
+        .await
+        .unwrap();
+    let output = search(&home, &["my-lib"]).await;
+    assert!(output.contains("my-lib = \"0.9.0\""), "{output}");
+}
+
+/// The search endpoint is a public read, a malformed query is a 400 in
+/// cargo's error format, and other methods and the authenticated publish
+/// route next to it behave as before (#3).
+#[tokio::test]
+async fn search_endpoint_auth_and_errors() {
+    let (_handle, _reg_root, addr, _token) = serve_registry().await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/api/v1/crates", addr);
+
+    let response = client.get(format!("{url}?q=x")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let body: serde_json::Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"crates": [], "meta": {"total": 0}})
+    );
+
+    for query in ["per_page=x", "per_page=-1", "q=a&q=b"] {
+        let response = client.get(format!("{url}?{query}")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        let body = response.text().await.unwrap();
+        assert!(body.contains("invalid query string"), "{query}: {body}");
+    }
+
+    let response = client.put(&url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let response = client.put(format!("{url}/new")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
 /// Yank/unyank over raw HTTP: `{"ok": true}` on success, 403 without a
 /// valid token, and a cargo-format 404 error for an unknown crate or
 /// version (#53).

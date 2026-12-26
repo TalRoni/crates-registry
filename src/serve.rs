@@ -47,6 +47,7 @@ use crate::publish::is_valid_crate_name;
 use crate::publish::is_valid_crate_version;
 use crate::publish::migrate_legacy_paths;
 use crate::publish::publish_crate;
+use crate::search::search_route;
 use crate::serve_frontend;
 use crate::sparse_index::sparse_index;
 use crate::yank::set_yanked;
@@ -409,6 +410,9 @@ pub async fn serve_with_limits_and_shutdown(
     // the git index.
     let sparse_index = sparse_index(index_folder.clone()).with(warp::trace::request());
 
+    // `cargo search` (#3). Unauthenticated, like the other index reads.
+    let search = search_route(index_folder.clone()).with(warp::trace::request());
+
     // Serve the contents of <root>/ at /crates. This allows for directly
     // downloading the .crate files, to which we redirect from the
     // download handler below.
@@ -557,6 +561,7 @@ pub async fn serve_with_limits_and_shutdown(
         .or(frontend)
         .or(crates)
         .or(download)
+        .or(search)
         .or(publish)
         .or(yank)
         .or(unyank)
@@ -1027,6 +1032,15 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
             RegistryErrors {
                 errors: vec![RegistryError {
                     detail: "Not found".to_string(),
+                }],
+            },
+        )
+    } else if err.find::<warp::reject::InvalidQuery>().is_some() {
+        (
+            StatusCode::BAD_REQUEST,
+            RegistryErrors {
+                errors: vec![RegistryError {
+                    detail: "invalid query string".to_string(),
                 }],
             },
         )

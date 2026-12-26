@@ -10,6 +10,7 @@ mod pack_crates;
 mod public_url;
 mod publish;
 mod rustup;
+mod search;
 mod serve;
 mod serve_frontend;
 mod sparse_index;

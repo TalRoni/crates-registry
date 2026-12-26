@@ -339,6 +339,17 @@ succeeds. An unknown crate or version gets a `404` with a cargo-format error bod
 (`{"errors":[{"detail":"..."}]}`). Yanked versions stay downloadable, so existing
 lockfiles keep working, but cargo won't pick them for new resolutions.
 
+### Searching
+`cargo search` finds crates in the registry by name:
+```bash
+cargo search my-crate --registry my-registry
+```
+It uses the cargo Web API endpoint `GET /api/v1/crates?q=<query>&per_page=<n>`, which needs no token, like all index
+reads. Matching ignores case and the difference between `-` and `_`, and several words must all occur in the name. An
+empty query lists all crates; one over 256 bytes is rejected. `per_page` defaults to 10 and is capped at 100. The version shown is the highest one that
+isn't yanked (or the highest yanked one if all are). Descriptions are not part of the index, so they are neither
+searched nor shown.
+
 ## Releasing / CD
 Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which first runs the `compose-smoke` check (see [Contributing / CI](#contributing--ci)) and, only if it passes, builds the Docker image and publishes it to Docker Hub as `talroni/crates-registry`, tagged with both the version (without the leading `v`) and `latest`.
 
