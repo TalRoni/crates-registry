@@ -698,6 +698,50 @@ async fn load_pack_file_rejects_corrupt_pack() {
     assert_eq!(std::fs::read(reg_root.path().join(init)).unwrap(), good);
 }
 
+/// Download leftovers in a pack sent to `PUT /api/load-pack-file` are
+/// neither written to the registry nor served (issue #89).
+#[tokio::test]
+async fn load_pack_file_skips_download_leftovers() {
+    use sha2::{Digest, Sha256};
+
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+    let client = reqwest::Client::new();
+    let data: &[u8] = b"cargo";
+    let sha = format!("{:x}  a.tar.xz\n", Sha256::digest(data));
+    let history = "[versions]\n\"2023-06-01\" = [\"dist/2023-06-01/a.tar.xz\", \
+                   \"dist/2023-06-01/b.tar.xz\"]\n";
+    let leftovers = [
+        "dist/2023-06-01/a.tar.xz.part",
+        "dist/2023-06-01/a.tar.xz.badsha256",
+        "dist/2023-06-01/b.tar.xz.notfound",
+    ];
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("dist/2023-06-01/a.tar.xz", data),
+        ("dist/2023-06-01/a.tar.xz.sha256", sha.as_bytes()),
+        ("mirror-1.70.0-history.toml", history.as_bytes()),
+    ];
+    files.extend(leftovers.map(|path| (path, &b"leftover"[..])));
+
+    let response = client
+        .put(format!("http://{addr}/api/load-pack-file"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/x-tar")
+        .body(pack_tar(&files))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let get = |path: &str| client.get(format!("http://{addr}/{path}")).send();
+    let response = get("dist/2023-06-01/a.tar.xz").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for path in leftovers {
+        assert!(!reg_root.path().join(path).exists(), "{path}");
+        let body = get(path).await.unwrap().text().await.unwrap();
+        assert_ne!(body, "leftover", "{path} is served");
+    }
+}
+
 /// The limits given to the server apply to `PUT /api/load-pack-file`: a pack
 /// over them gets a 400 naming the option, leaves nothing behind, and the
 /// server keeps accepting packs within them (issue #82).

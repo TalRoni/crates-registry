@@ -75,6 +75,10 @@ artifact is missing, or a file listed in the pack's `mirror-*-history.toml` is i
 `mirror-*-history.toml` files stay untouched (`PUT /api/load-pack-file` returns `400` with the same message).
 Re-copy the pack file and unpack it again. (`rustup/release-stable.toml` has no upstream checksum and is exempt.)
 
+Files that failed or interrupted downloads leave in a pack (`*.part`, `*.notfound`, `*.badsha256`) are not copied into the
+registry; `unpack` logs how many it skipped. Which files upstream didn't have (`*.notfound`) is recorded in
+`<root>/.unpack-notfound.json`, so that later packs listing them aren't rejected as incomplete. Keep that file.
+
 Crates in the pack are checked against the `cksum` of their index entry in the same pass, and a corrupt or missing
 `.crate` rejects the whole pack the same way. They are then added to the registry like a publish: under the same
 lock as publish/yank, `.crate` files first, then the index files, then a single git commit (rolled back if it
