@@ -12,3 +12,12 @@ updates:
       compatible:
         patterns: ["*"]
         update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: "/frontend"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0 # security updates only
+    groups:
+      frontend-security:
+        applies-to: security-updates
+        patterns: ["*"]
