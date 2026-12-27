@@ -73,7 +73,19 @@ and `rustup-init` binaries against the `.sha256` file shipped next to them, and 
 listed in the (verified) channel manifest. If any file is corrupt or truncated, has no checksum, a `.sha256` file's
 artifact is missing, or a file listed in the pack's `mirror-*-history.toml` is in neither the pack nor the registry, the whole unpack is rejected with an error naming every bad file, and the registry and its
 `mirror-*-history.toml` files stay untouched (`PUT /api/load-pack-file` returns `400` with the same message).
-Re-copy the pack file and unpack it again. (`rustup/release-stable.toml` has no upstream checksum and is exempt.)
+Re-copy the pack file and unpack it again. (`rustup/release-stable.toml` has no upstream checksum, so only the pack's
+manifest covers it.)
+
+`pack` also writes a manifest, `pack-manifest.json`, as the last entry of the pack. It lists the path and SHA-256 of every
+other file, so a pack that was cut off while copying is recognized even if everything still in it is intact. A pack
+without a manifest is rejected, as is one with files that are missing, changed or not listed. The manifest is not copied
+into the registry. It detects corruption, not tampering: anyone who can modify a pack can also rewrite its manifest, so only
+unpack packs from a source you trust.
+
+Packs made by earlier releases have no manifest. To unpack one, pass `--allow-missing-manifest` to `unpack`, or to `serve`
+for `PUT /api/load-pack-file` and the UI page. Make sure that the file was copied completely (e.g. compare `sha256sum` on
+both sides), since missing files may then go unnoticed. Earlier releases can't unpack packs that have a manifest, so upgrade
+the offline side first.
 
 Files that failed or interrupted downloads leave in a pack (`*.part`, `*.notfound`, `*.badsha256`) are not copied into the
 registry; `unpack` logs how many it skipped. Which files upstream didn't have (`*.notfound`) is recorded in
@@ -351,13 +363,15 @@ isn't yanked (or the highest yanked one if all are). Descriptions are not part o
 searched nor shown.
 
 ## Releasing / CD
-Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which first runs the `compose-smoke` check (see [Contributing / CI](#contributing--ci)) and, only if it passes, builds the Docker image and publishes it to Docker Hub as `talroni/crates-registry`, tagged with both the version (without the leading `v`) and `latest`.
+Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which first runs the `compose-smoke` check (see [Contributing / CI](#contributing--ci)) and, only if it passes, builds the Docker image and publishes it to Docker Hub as `talroni/crates-registry`, tagged with both the version (without the leading `v`) and `latest`. Afterwards it copies `docs/docker-hub.md` to the overview on the Docker Hub page; if that fails, the release still succeeds.
 
 ## Contributing / CI
 
 Every push and pull request runs five CI jobs defined in
 `.github/workflows/docker-image.yml`:
 * `build-and-test` — builds the Docker image and runs `cargo test` inside it.
+  This includes checks that `docs/docker-hub.md` fits Docker Hub's size limits, has
+  working links and matches the commands, ports and flags documented here.
 * `lint` — `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --all-features -- -D warnings`. A PR with
   formatting drift or new clippy warnings will fail this job.

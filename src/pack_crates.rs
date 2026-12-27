@@ -1296,6 +1296,8 @@ source = "git+https://example.org/gitdep#abc"
             .map(|e| e.path().unwrap().to_string_lossy().into_owned())
             .map(|p| p.trim_start_matches("./").to_string())
             .collect();
+        // The manifest (#107) is the last entry.
+        assert_eq!(names.pop().unwrap(), "pack-manifest.json");
         names.sort();
         assert_eq!(
             names,

@@ -3,7 +3,7 @@ use std::{net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
 use clap::{Args, Parser, Subcommand};
 
 use crate::git_backend::GitBackendLimits;
-use crate::pack::UnpackLimits;
+use crate::pack::{UnpackLimits, UnpackOptions};
 use crate::public_url::PublicUrl;
 use crate::serve::ConnectionLimits;
 
@@ -30,7 +30,7 @@ pub enum Commands {
     Serve(ServeArgs),
 }
 
-/// The `--max-unpacked-*` options shared by `unpack` and `serve`.
+/// The options for unpacking a pack file, shared by `unpack` and `serve`.
 #[derive(Args)]
 pub struct UnpackLimitArgs {
     /// Maximum total size, in bytes, a pack file may unpack to. Larger packs
@@ -42,6 +42,11 @@ pub struct UnpackLimitArgs {
     /// default is 512 MiB.
     #[arg(long, value_name = "BYTES", env = "REGISTRY_MAX_UNPACKED_ENTRY_SIZE", default_value_t = UnpackLimits::DEFAULT_MAX_ENTRY_BYTES, value_parser = clap::value_parser!(u64).range(1..))]
     pub max_unpacked_entry_size: u64,
+    /// Accept pack files without a `pack-manifest.json`, as made by releases
+    /// before it was added. Such a pack may be incomplete without an error,
+    /// so check that the file was copied completely.
+    #[arg(long)]
+    pub allow_missing_manifest: bool,
 }
 
 impl UnpackLimitArgs {
@@ -50,6 +55,14 @@ impl UnpackLimitArgs {
         UnpackLimits {
             max_total_bytes: self.max_unpacked_size,
             max_entry_bytes: self.max_unpacked_entry_size,
+        }
+    }
+
+    /// All options for unpacking a pack file.
+    pub fn options(&self) -> UnpackOptions {
+        UnpackOptions {
+            limits: self.limits(),
+            allow_missing_manifest: self.allow_missing_manifest,
         }
     }
 }
@@ -248,6 +261,7 @@ mod tests {
             unpack_limits: UnpackLimitArgs {
                 max_unpacked_size: UnpackLimits::DEFAULT_MAX_TOTAL_BYTES,
                 max_unpacked_entry_size: UnpackLimits::DEFAULT_MAX_ENTRY_BYTES,
+                allow_missing_manifest: false,
             },
         }
     }
@@ -445,8 +459,8 @@ mod tests {
         for command in [&serve[..], &unpack[..]] {
             let parse = |extra: &[&str]| {
                 Cli::try_parse_from(command.iter().chain(extra)).map(|cli| match cli.command {
-                    Commands::Serve(a) => a.unpack_limits.limits(),
-                    Commands::Unpack(a) => a.unpack_limits.limits(),
+                    Commands::Serve(a) => a.unpack_limits.options(),
+                    Commands::Unpack(a) => a.unpack_limits.options(),
                     _ => panic!("expected serve or unpack"),
                 })
             };
@@ -456,7 +470,7 @@ mod tests {
             if std::env::var_os("REGISTRY_MAX_UNPACKED_SIZE").is_none()
                 && std::env::var_os("REGISTRY_MAX_UNPACKED_ENTRY_SIZE").is_none()
             {
-                assert_eq!(parse(&[]).unwrap(), UnpackLimits::default());
+                assert_eq!(parse(&[]).unwrap(), UnpackOptions::default());
             }
             assert_eq!(
                 parse(&[
@@ -465,11 +479,18 @@ mod tests {
                     "--max-unpacked-entry-size",
                     "1024",
                 ])
-                .unwrap(),
+                .unwrap()
+                .limits,
                 UnpackLimits {
                     max_total_bytes: 4096,
                     max_entry_bytes: 1024,
                 }
+            );
+            assert!(!parse(&[]).unwrap().allow_missing_manifest);
+            assert!(
+                parse(&["--allow-missing-manifest"])
+                    .unwrap()
+                    .allow_missing_manifest
             );
             assert!(parse(&["--max-unpacked-size", "0"]).is_err());
             assert!(parse(&["--max-unpacked-entry-size", "0"]).is_err());
