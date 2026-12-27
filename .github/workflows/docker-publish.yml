@@ -39,3 +39,34 @@ jobs:
           tags: |
             talroni/crates-registry:${{ steps.version.outputs.VERSION }}
             talroni/crates-registry:latest
+
+  # Copies docs/docker-hub.md to the Docker Hub page (#34). A separate job that
+  # runs after the push and may fail, so it can never block or fail a release.
+  # If it fails, re-run this job or paste the file on Docker Hub by hand.
+  docker-hub-overview:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Pinned to a commit because it gets the Docker Hub token.
+      # tests/docker-hub-overview.rs checks the file and both size limits.
+      - name: Update the Docker Hub overview
+        timeout-minutes: 2 # a hang then counts as a failure, not as a cancelled job
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: talroni/crates-registry
+          short-description: Offline registry server for Rust crates and rustup toolchains
+          readme-filepath: docs/docker-hub.md
+
+      - name: Report a failed update
+        if: failure()
+        run: echo "::warning::The Docker Hub overview was not updated. The image itself was published."
