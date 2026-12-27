@@ -64,6 +64,8 @@ mirror.)
 ### Unpacking
 Unpack the packed file that contains the rustup installations in the registry folder.
 You can load the tar file through the UI at http://server-adress/manage-installations. Follow the instructions in the page.
+The upload needs the server's shared token (where to find it is described under
+[Security / Deployment](#security--deployment)). The page keeps it in memory only, so enter it again after leaving the page.
 Another option is to load the tar file using the unpack command:
 ```bash
 $ crates-registry unpack --packed-file /packed_file.tar --root-registry /path/to/registry/folder
