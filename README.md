@@ -363,13 +363,15 @@ isn't yanked (or the highest yanked one if all are). Descriptions are not part o
 searched nor shown.
 
 ## Releasing / CD
-Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which first runs the `compose-smoke` check (see [Contributing / CI](#contributing--ci)) and, only if it passes, builds the Docker image and publishes it to Docker Hub as `talroni/crates-registry`, tagged with both the version (without the leading `v`) and `latest`.
+Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which first runs the `compose-smoke` check (see [Contributing / CI](#contributing--ci)) and, only if it passes, builds the Docker image and publishes it to Docker Hub as `talroni/crates-registry`, tagged with both the version (without the leading `v`) and `latest`. Afterwards it copies `docs/docker-hub.md` to the overview on the Docker Hub page; if that fails, the release still succeeds.
 
 ## Contributing / CI
 
 Every push and pull request runs five CI jobs defined in
 `.github/workflows/docker-image.yml`:
 * `build-and-test` — builds the Docker image and runs `cargo test` inside it.
+  This includes checks that `docs/docker-hub.md` fits Docker Hub's size limits, has
+  working links and matches the commands, ports and flags documented here.
 * `lint` — `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --all-features -- -D warnings`. A PR with
   formatting drift or new clippy warnings will fail this job.
