@@ -4,7 +4,20 @@ import { LoadPackedFile } from "./LoadPackedFile";
 
 const pack = new File(["pack"], "pack.tar", { type: "application/x-tar" });
 
-const upload = (fetchMock: jest.Mock) => {
+// The file input has no role or usable label to find it by.
+const fileInput = () =>
+  // eslint-disable-next-line testing-library/no-node-access
+  document.querySelector<HTMLInputElement>('input[type="file"]')!;
+
+const enterToken = (value: string) =>
+  fireEvent.change(screen.getByLabelText("Registry token"), {
+    target: { value },
+  });
+
+const pickPack = () =>
+  fireEvent.change(fileInput(), { target: { files: [pack] } });
+
+const upload = (fetchMock: jest.Mock, token = "secret") => {
   // Respond after a moment, like a real server: react-toastify drops an update
   // to a toast that it has not mounted yet.
   global.fetch = async (...args) => {
@@ -17,11 +30,8 @@ const upload = (fetchMock: jest.Mock) => {
       <ToastContainer />
     </>
   );
-  // The file input has no role or usable label to find it by.
-  // eslint-disable-next-line testing-library/no-node-access
-  fireEvent.change(document.querySelector('input[type="file"]')!, {
-    target: { files: [pack] },
-  });
+  enterToken(token);
+  pickPack();
 };
 
 const rejectedWith = (status: number, json: () => Promise<any>) =>
@@ -107,7 +117,57 @@ test("shows HTML in the message as inert text", async () => {
   );
 });
 
-test("a successful upload is sent and reported as before", async () => {
+test("a rejected token is reported as such", async () => {
+  upload(
+    rejectedWith(403, errors("invalid or missing authentication token")),
+    "wrong"
+  );
+  const message = await settledToast(/^upload failed/);
+  expect(message.textContent).toBe("upload failed: missing or wrong token");
+});
+
+test.each(["", "  ", "Bearer "])(
+  "asks for the token instead of uploading without one (%j)",
+  async (token) => {
+    const fetchMock = jest.fn();
+    upload(fetchMock, token);
+    const message = await settledToast(/^upload failed/);
+    expect(message.textContent).toBe(
+      "upload failed: enter the registry token first"
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  }
+);
+
+test("the same pack can be picked again after correcting the token", async () => {
+  const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+  upload(fetchMock, "");
+  await settledToast(/^upload failed/);
+  // Browsers fire no change event for a file that is still selected.
+  expect(fileInput().files).toHaveLength(0);
+  enterToken("secret");
+  pickPack();
+  expect(await screen.findByText("uploaded successfully.")).toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+test.each(["secret", " secret ", "Bearer secret", "bearer secret"])(
+  "sends the token (entered as %j) and doesn't store it",
+  async (token) => {
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+    upload(fetchMock, token);
+    await screen.findByText("uploaded successfully.");
+    const [url, { headers }] = fetchMock.mock.calls[0];
+    expect(url).toBe("api/load-pack-file");
+    expect(headers).toEqual({ Authorization: "Bearer secret" });
+    expect(localStorage).toHaveLength(0);
+    expect(sessionStorage).toHaveLength(0);
+    expect(document.cookie).toBe("");
+    expect(window.location.href).not.toContain("secret");
+  }
+);
+
+test("a successful upload is sent and reported", async () => {
   const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200 });
   upload(fetchMock);
   expect(await screen.findByText("uploaded successfully.")).toBeInTheDocument();
@@ -115,6 +175,7 @@ test("a successful upload is sent and reported as before", async () => {
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(fetchMock).toHaveBeenCalledWith("api/load-pack-file", {
     method: "put",
+    headers: { Authorization: "Bearer secret" },
     body: pack,
   });
 });
