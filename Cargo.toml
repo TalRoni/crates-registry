@@ -49,7 +49,7 @@ toml = "0.7"
 tar = "0.4"
 flate2 = "1.0"
 tempfile = { version = "3.1" }
-env_logger = "0.10"
+env_logger = "0.11"
 bytes = "1.4"
 itertools = "0.11"
 include_dir = "0.7"
