@@ -16,7 +16,7 @@ use warp::Filter;
 
 use crate::auth::with_auth;
 use crate::index::Index;
-use crate::pack::{unpack_with_index, UnpackLimits};
+use crate::pack::{unpack_with_index, UnpackOptions};
 use crate::serve::ServerError;
 
 static FRONTEND: Dir<'_> = include_dir!("$OUT_DIR/frontend_dist_folder/");
@@ -110,7 +110,7 @@ fn frontend_api(
     root: &Path,
     token: Arc<String>,
     index: Arc<Index>,
-    unpack_limits: UnpackLimits,
+    unpack_options: UnpackOptions,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
     let path_for_platforms = root.to_path_buf();
     let available_platforms = warp::path("api")
@@ -145,7 +145,8 @@ fn frontend_api(
     // actual unpack runs via `tokio::task::spawn_blocking` (src/pack.rs)
     // so it doesn't block the async executor. Crates carried by the pack
     // (#63) are merged into the server's index under its publish lock.
-    // What the pack may expand to is capped by `unpack_limits` (#82).
+    // `unpack_options` caps what the pack may expand to (#82) and says
+    // whether it needs a manifest (#107).
     let load_pack_file = warp::path("api")
         .and(warp::path("load-pack-file"))
         .and(warp::put())
@@ -171,7 +172,7 @@ fn frontend_api(
                     error!("error writing file: {}", e);
                     warp::reject::reject()
                 })?;
-                unpack_with_index(tmp.path(), &path_for_loading, Some(index), unpack_limits)
+                unpack_with_index(tmp.path(), &path_for_loading, Some(index), unpack_options)
                     .await
                     .map_err(|e| warp::reject::custom(ServerError(anyhow!(e))))?;
                 Ok(warp::reply())
@@ -187,7 +188,7 @@ pub fn serve_frontend(
     root: &Path,
     token: Arc<String>,
     index: Arc<Index>,
-    unpack_limits: UnpackLimits,
+    unpack_options: impl Into<UnpackOptions>,
 ) -> impl warp::Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
     let home_page = warp::path::end().and(warp::get()).and_then(|| async {
         FRONTEND
@@ -205,6 +206,6 @@ pub fn serve_frontend(
                 .map(|f| Response::new(f.contents().into()))
         });
 
-    let api = frontend_api(root, token, index, unpack_limits);
+    let api = frontend_api(root, token, index, unpack_options.into());
     home_page.or(api).or(static_files)
 }

@@ -73,7 +73,19 @@ and `rustup-init` binaries against the `.sha256` file shipped next to them, and 
 listed in the (verified) channel manifest. If any file is corrupt or truncated, has no checksum, a `.sha256` file's
 artifact is missing, or a file listed in the pack's `mirror-*-history.toml` is in neither the pack nor the registry, the whole unpack is rejected with an error naming every bad file, and the registry and its
 `mirror-*-history.toml` files stay untouched (`PUT /api/load-pack-file` returns `400` with the same message).
-Re-copy the pack file and unpack it again. (`rustup/release-stable.toml` has no upstream checksum and is exempt.)
+Re-copy the pack file and unpack it again. (`rustup/release-stable.toml` has no upstream checksum, so only the pack's
+manifest covers it.)
+
+`pack` also writes a manifest, `pack-manifest.json`, as the last entry of the pack. It lists the path and SHA-256 of every
+other file, so a pack that was cut off while copying is recognized even if everything still in it is intact. A pack
+without a manifest is rejected, as is one with files that are missing, changed or not listed. The manifest is not copied
+into the registry. It detects corruption, not tampering: anyone who can modify a pack can also rewrite its manifest, so only
+unpack packs from a source you trust.
+
+Packs made by earlier releases have no manifest. To unpack one, pass `--allow-missing-manifest` to `unpack`, or to `serve`
+for `PUT /api/load-pack-file` and the UI page. Make sure that the file was copied completely (e.g. compare `sha256sum` on
+both sides), since missing files may then go unnoticed. Earlier releases can't unpack packs that have a manifest, so upgrade
+the offline side first.
 
 Files that failed or interrupted downloads leave in a pack (`*.part`, `*.notfound`, `*.badsha256`) are not copied into the
 registry; `unpack` logs how many it skipped. Which files upstream didn't have (`*.notfound`) is recorded in

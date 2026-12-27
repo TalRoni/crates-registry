@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 
 use crates_registry::{
     load_or_generate_token, serve, serve_with_git_limits, serve_with_limits_and_shutdown, unpack,
-    ConnectionLimits, GitBackendLimits, PublicUrl, UnpackLimits,
+    ConnectionLimits, GitBackendLimits, PublicUrl, UnpackLimits, UnpackOptions,
 };
 
 const REGISTRY: &str = "e2e-test-registry";
@@ -636,8 +636,22 @@ async fn publish_of_corrupt_crate_is_rejected_with_400() {
     assert!(!reg_root.path().join("crates/co").exists());
 }
 
-/// Build an in-memory pack tar with the given `(path, content)` entries.
+/// Build an in-memory pack tar with the given `(path, content)` entries and
+/// the manifest listing them.
 fn pack_tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let hashes: std::collections::BTreeMap<&str, String> = files
+        .iter()
+        .map(|(path, data)| (*path, format!("{:x}", Sha256::digest(data))))
+        .collect();
+    let manifest = serde_json::json!({"format": 1, "files": hashes}).to_string();
+    let mut files = files.to_vec();
+    files.push(("pack-manifest.json", manifest.as_bytes()));
+    raw_pack_tar(&files)
+}
+
+/// Build an in-memory tar with exactly the given `(path, content)` entries.
+fn raw_pack_tar(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for (path, data) in files {
         let mut header = tar::Header::new_gnu();
@@ -803,6 +817,68 @@ async fn load_pack_file_enforces_unpack_limits() {
 
     assert_eq!(put(1000).await.unwrap().status(), StatusCode::OK);
     assert!(root.path().join("dist/a.bin").is_file());
+}
+
+/// `PUT /api/load-pack-file` rejects a pack without a manifest with a 400
+/// naming the option that allows it, and accepts it with that option (#107).
+#[tokio::test]
+async fn load_pack_file_requires_the_pack_manifest() {
+    use sha2::{Digest, Sha256};
+
+    let data: &[u8] = b"cargo";
+    let sha = format!("{:x}  a.tar.xz\n", Sha256::digest(data));
+    let pack = raw_pack_tar(&[
+        ("dist/a.tar.xz", data),
+        ("dist/a.tar.xz.sha256", sha.as_bytes()),
+    ]);
+    for allow_missing_manifest in [false, true] {
+        let root = tempdir().unwrap();
+        let path = root.path().to_owned();
+        let listener = get_listener_in_available_port().await;
+        let addr = listener.local_addr().unwrap();
+        let token_file = path.join("token.txt");
+        let token = load_or_generate_token(&token_file).unwrap();
+        let handle = spawn(async move {
+            serve_with_limits_and_shutdown(
+                &path,
+                listener,
+                addr,
+                &token_file,
+                None,
+                GitBackendLimits::default(),
+                ConnectionLimits::default(),
+                UnpackOptions {
+                    allow_missing_manifest,
+                    ..UnpackOptions::default()
+                },
+                std::future::pending(),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+        });
+        let response = reqwest::Client::new()
+            .put(format!("http://{addr}/api/load-pack-file"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/x-tar")
+            .body(pack.clone())
+            .send()
+            .await
+            .unwrap();
+        if allow_missing_manifest {
+            assert_eq!(response.status(), StatusCode::OK);
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response.text().await.unwrap();
+            assert!(body.contains("pack-manifest.json: missing"), "{body}");
+            assert!(body.contains("--allow-missing-manifest"), "{body}");
+        }
+        assert_eq!(
+            root.path().join("dist/a.tar.xz").exists(),
+            allow_missing_manifest
+        );
+        handle.abort();
+    }
 }
 
 /// Read the `yanked` flag of `name`@`vers` from the registry's index.
@@ -1602,6 +1678,9 @@ async fn load_pack_file_with_crates_is_consumable_over_sparse() {
         for entry in archive.entries().unwrap() {
             let mut entry = entry.unwrap();
             let path = entry.path().unwrap().to_string_lossy().into_owned();
+            if path == "pack-manifest.json" {
+                continue; // `pack_tar` writes a new one.
+            }
             let mut buf = Vec::new();
             std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
             files.push((
