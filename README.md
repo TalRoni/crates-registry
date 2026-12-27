@@ -64,6 +64,8 @@ mirror.)
 ### Unpacking
 Unpack the packed file that contains the rustup installations in the registry folder.
 You can load the tar file through the UI at http://server-adress/manage-installations. Follow the instructions in the page.
+The upload needs the server's shared token (where to find it is described under
+[Security / Deployment](#security--deployment)). The page keeps it in memory only, so enter it again after leaving the page.
 Another option is to load the tar file using the unpack command:
 ```bash
 $ crates-registry unpack --packed-file /packed_file.tar --root-registry /path/to/registry/folder
@@ -73,7 +75,19 @@ and `rustup-init` binaries against the `.sha256` file shipped next to them, and 
 listed in the (verified) channel manifest. If any file is corrupt or truncated, has no checksum, a `.sha256` file's
 artifact is missing, or a file listed in the pack's `mirror-*-history.toml` is in neither the pack nor the registry, the whole unpack is rejected with an error naming every bad file, and the registry and its
 `mirror-*-history.toml` files stay untouched (`PUT /api/load-pack-file` returns `400` with the same message).
-Re-copy the pack file and unpack it again. (`rustup/release-stable.toml` has no upstream checksum and is exempt.)
+Re-copy the pack file and unpack it again. (`rustup/release-stable.toml` has no upstream checksum, so only the pack's
+manifest covers it.)
+
+`pack` also writes a manifest, `pack-manifest.json`, as the last entry of the pack. It lists the path and SHA-256 of every
+other file, so a pack that was cut off while copying is recognized even if everything still in it is intact. A pack
+without a manifest is rejected, as is one with files that are missing, changed or not listed. The manifest is not copied
+into the registry. It detects corruption, not tampering: anyone who can modify a pack can also rewrite its manifest, so only
+unpack packs from a source you trust.
+
+Packs made by earlier releases have no manifest. To unpack one, pass `--allow-missing-manifest` to `unpack`, or to `serve`
+for `PUT /api/load-pack-file` and the UI page. Make sure that the file was copied completely (e.g. compare `sha256sum` on
+both sides), since missing files may then go unnoticed. Earlier releases can't unpack packs that have a manifest, so upgrade
+the offline side first.
 
 Files that failed or interrupted downloads leave in a pack (`*.part`, `*.notfound`, `*.badsha256`) are not copied into the
 registry; `unpack` logs how many it skipped. Which files upstream didn't have (`*.notfound`) is recorded in
@@ -95,8 +109,8 @@ Packs with several toolchains for several platforms can be larger, and a toolcha
 `--platforms`) always is. Pass `--max-unpacked-size` (in bytes) for them, e.g. `4294967296` for 4 GiB.
 `--max-unpacked-entry-size` is the limit for a single file and rarely needs raising. Both options (or the
 environment variables `REGISTRY_MAX_UNPACKED_SIZE` and `REGISTRY_MAX_UNPACKED_ENTRY_SIZE`) also exist for `serve`, where they
-apply to `PUT /api/load-pack-file` and the UI page. The UI only reports that the upload failed; the server's response names the
-limit. An upload to the server is also limited to 1 GiB; use the `unpack` command for larger pack files. Packs
+apply to `PUT /api/load-pack-file` and the UI page. If a pack is over a limit, the server's response and the UI name the
+option to raise. An upload to the server is also limited to 1 GiB; use the `unpack` command for larger pack files. Packs
 containing symbolic or hard links are rejected (`pack` never writes them).
 
 **Unpacking into a live server:** the supported way to load a pack into a running server is `PUT
@@ -351,13 +365,15 @@ isn't yanked (or the highest yanked one if all are). Descriptions are not part o
 searched nor shown.
 
 ## Releasing / CD
-Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which first runs the `compose-smoke` check (see [Contributing / CI](#contributing--ci)) and, only if it passes, builds the Docker image and publishes it to Docker Hub as `talroni/crates-registry`, tagged with both the version (without the leading `v`) and `latest`.
+Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which first runs the `compose-smoke` check (see [Contributing / CI](#contributing--ci)) and, only if it passes, builds the Docker image and publishes it to Docker Hub as `talroni/crates-registry`, tagged with both the version (without the leading `v`) and `latest`. Afterwards it copies `docs/docker-hub.md` to the overview on the Docker Hub page; if that fails, the release still succeeds.
 
 ## Contributing / CI
 
 Every push and pull request runs five CI jobs defined in
 `.github/workflows/docker-image.yml`:
 * `build-and-test` — builds the Docker image and runs `cargo test` inside it.
+  This includes checks that `docs/docker-hub.md` fits Docker Hub's size limits, has
+  working links and matches the commands, ports and flags documented here.
 * `lint` — `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --all-features -- -D warnings`. A PR with
   formatting drift or new clippy warnings will fail this job.
