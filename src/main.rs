@@ -68,7 +68,7 @@ async fn run() -> Result<()> {
                 tls,
                 git_limits,
                 connection_limits,
-                serve_args.unpack_limits.limits(),
+                serve_args.unpack_limits.options(),
                 shutdown,
                 Duration::from_secs(serve_args.shutdown_timeout),
             )
@@ -87,7 +87,7 @@ async fn run() -> Result<()> {
             unpack_with_limits(
                 &unpack_args.packed_file,
                 &unpack_args.root_registry,
-                unpack_args.unpack_limits.limits(),
+                unpack_args.unpack_limits.options(),
             )
             .await?
         }
