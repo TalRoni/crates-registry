@@ -118,5 +118,29 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
+  # The websocket-driver override in frontend/package.json is outside the range
+  # sockjs asks for, so check that a websocket round trip through sockjs works.
+  # Same Node image as the frontend stage of the Dockerfile.
+  frontend-dev-server-smoke:
+    runs-on: ubuntu-latest
+    container: node:bullseye
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install yarn
+        run: npm install -g yarn
+
+      - name: Install the locked dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Websocket round trip through the dev server
+        run: node scripts/dev-server-smoke.js
+
   compose-smoke:
     uses: ./.github/workflows/compose-smoke.yml
