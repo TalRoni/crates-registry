@@ -19,6 +19,7 @@ use crate::{
         collect_crates, is_crates_pack_path, plan_crates, rollback_crates, verify_crates,
         write_crates, PackedCrate, CRATES_PACK_DIR,
     },
+    pack_manifest::{build_manifest, verify_manifest, PACK_MANIFEST},
     publish::migrate_legacy_paths,
     rustup::{download_latest, download_pinned_rust_version, ChannelHistoryFile},
 };
@@ -53,12 +54,28 @@ pub async fn pack(pack_args: PackArgs) -> Result<()> {
     );
 
     remove_failed_downloads(root_registry.path())?;
-    let tar_file = File::create(&pack_args.pack_file)?;
-    // let enc = GzEncoder::new(tar_gz, Compression::none());
-    let mut tar = tar::Builder::new(tar_file);
-    tar.append_dir_all(".", root_registry.path())?;
+    write_pack(root_registry.path(), &pack_args.pack_file)?;
 
     info!("The packing finished");
+    Ok(())
+}
+
+/// Write everything in `dir` to the tar file `pack_file`, followed by the
+/// manifest of all files (#107). The manifest must stay the last entry, so
+/// that a pack that is cut off anywhere loses it.
+fn write_pack(dir: &Path, pack_file: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    staged_files(dir, dir, &mut files)?;
+    let manifest = build_manifest(dir, &files)?;
+
+    let mut tar = tar::Builder::new(File::create(pack_file)?);
+    tar.append_dir_all(".", dir)?;
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(manifest.len() as u64);
+    tar.append_data(&mut header, PACK_MANIFEST, manifest.as_slice())?;
+    // Not left to `Drop`, which ignores errors.
+    tar.into_inner()?;
     Ok(())
 }
 
@@ -164,6 +181,27 @@ impl Default for UnpackLimits {
         Self {
             max_total_bytes: Self::DEFAULT_MAX_TOTAL_BYTES,
             max_entry_bytes: Self::DEFAULT_MAX_ENTRY_BYTES,
+        }
+    }
+}
+
+/// How to unpack a pack file. [`UnpackLimits`] convert into it, with the
+/// default for everything else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnpackOptions {
+    /// What the pack may expand to.
+    pub limits: UnpackLimits,
+    /// Accept a pack without a manifest (`--allow-missing-manifest`), i.e.
+    /// one made by a release from before #107. Files missing from such a
+    /// pack may go unnoticed. A manifest that is there is always verified.
+    pub allow_missing_manifest: bool,
+}
+
+impl From<UnpackLimits> for UnpackOptions {
+    fn from(limits: UnpackLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
         }
     }
 }
@@ -349,9 +387,12 @@ fn manifest_hashes(contents: &str) -> Vec<(PathBuf, String)> {
 /// * Every file listed in an incoming `mirror-*-history.toml` must be in
 ///   the pack or already in `root`, which catches packs truncated at a tar
 ///   entry boundary (those extract without error). Files in `notfound` are
-///   known to be missing upstream and accepted as well.
+///   known to be missing upstream and accepted as well. Files that no
+///   history lists are only covered by the pack's manifest
+///   ([`verify_manifest`]).
 ///
 /// `files` must not contain download leftovers ([`is_download_leftover`]).
+/// `digests` holds the SHA-256 of files that were already hashed.
 ///
 /// All problems are collected (as `(path, message)`) so the error names
 /// every bad file.
@@ -360,6 +401,7 @@ fn checksum_problems(
     root: &Path,
     files: &[PathBuf],
     notfound: &BTreeSet<PathBuf>,
+    mut digests: HashMap<PathBuf, String>,
 ) -> Vec<(PathBuf, String)> {
     let staged: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
     let artifacts: Vec<&Path> = files
@@ -369,7 +411,6 @@ fn checksum_problems(
         .collect();
     let mut problems: Vec<(PathBuf, String)> = Vec::new();
     let mut bad: HashSet<PathBuf> = HashSet::new();
-    let mut digests: HashMap<PathBuf, String> = HashMap::new();
     // `Err` holds a problem description (the file couldn't be read).
     let mut digest = |rel: &Path| -> std::result::Result<String, String> {
         if let Some(d) = digests.get(rel) {
@@ -861,8 +902,12 @@ fn make_accessible(_staging: &Path, _rel: &Path) -> Result<()> {
 /// Extract `packed_file` and verify it as a whole before anything in the
 /// registry is touched (blocking):
 ///
-/// * it may not expand to more than `limits` ([`extract_limited`]);
-/// * only toolchain areas and `crates-pack/` may appear in the pack;
+/// * it may not expand to more than `options.limits` ([`extract_limited`]);
+/// * only toolchain areas, `crates-pack/` and the manifest may appear in the
+///   pack;
+/// * its files must be exactly the ones its manifest lists, with the same
+///   hashes ([`verify_manifest`], #107). The manifest is then dropped from
+///   staging;
 /// * every toolchain file is checked against its `.sha256` or the channel
 ///   manifest that lists it, and every packed crate against the `cksum`
 ///   of its index entry; a corrupt, truncated or unchecksummed file
@@ -873,23 +918,31 @@ fn make_accessible(_staging: &Path, _rel: &Path) -> Result<()> {
 fn stage_and_verify(
     packed_file: &Path,
     root_registry: &Path,
-    limits: UnpackLimits,
+    options: UnpackOptions,
 ) -> Result<StagedPack> {
     fs::create_dir_all(root_registry)?;
     let staging = tempfile::Builder::new()
         .prefix(".unpack-staging-")
         .tempdir_in(root_registry)?;
-    extract_limited(packed_file, staging.path(), limits)?;
+    extract_limited(packed_file, staging.path(), options.limits)?;
 
     let mut files = Vec::new();
     staged_files(staging.path(), staging.path(), &mut files)?;
     files.sort();
+    let has_manifest = files.iter().any(|rel| rel == Path::new(PACK_MANIFEST));
+    files.retain(|rel| rel != Path::new(PACK_MANIFEST));
     if let Some(rel) = files.iter().find(|rel| !is_allowed_pack_path(rel)) {
         bail!(
             "pack file contains {}, outside of the toolchain areas (dist/, rustup/, \
              mirror-*-history.toml) and {CRATES_PACK_DIR}/",
             rel.display()
         );
+    }
+    let manifest = verify_manifest(staging.path(), &files, options.allow_missing_manifest);
+    // `commit_toolchain` only moves planned files out of the staging root, so
+    // this is a second safeguard against copying it into the registry.
+    if has_manifest {
+        fs::remove_file(staging.path().join(PACK_MANIFEST))?;
     }
     let (crate_files, files): (Vec<PathBuf>, Vec<PathBuf>) =
         files.into_iter().partition(|rel| is_crates_pack_path(rel));
@@ -901,9 +954,23 @@ fn stage_and_verify(
         .collect();
     let mut known_notfound = read_notfound_record(root_registry)?;
     known_notfound.extend(notfound.iter().cloned());
-    let mut problems = checksum_problems(staging.path(), root_registry, &files, &known_notfound);
+    let mut problems = checksum_problems(
+        staging.path(),
+        root_registry,
+        &files,
+        &known_notfound,
+        manifest.digests,
+    );
     let (crates, crate_problems) = verify_crates(staging.path(), &crate_files);
     problems.extend(crate_problems);
+    // Report a file once, even if it also differs from the manifest.
+    let reported: HashSet<PathBuf> = problems.iter().map(|(rel, _)| rel.clone()).collect();
+    problems.extend(
+        manifest
+            .problems
+            .into_iter()
+            .filter(|(rel, _)| !reported.contains(rel)),
+    );
     if !problems.is_empty() {
         problems.sort();
         return Err(CorruptPack(problems.into_iter().map(|(_, msg)| msg).collect()).into());
@@ -1087,13 +1154,13 @@ pub(crate) async fn unpack_with_index(
     packed_file: &Path,
     root_registry: &Path,
     index: Option<Arc<Index>>,
-    limits: UnpackLimits,
+    options: UnpackOptions,
 ) -> Result<()> {
     crate::critical::spawn(unpack_task(
         packed_file.to_path_buf(),
         root_registry.to_path_buf(),
         index,
-        limits,
+        options,
     ))
     .await
     .context("unpack task failed")?
@@ -1103,11 +1170,12 @@ async fn unpack_task(
     packed_file: PathBuf,
     root: PathBuf,
     index: Option<Arc<Index>>,
-    limits: UnpackLimits,
+    options: UnpackOptions,
 ) -> Result<()> {
     let staged = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || stage_and_verify(&packed_file, &root, limits)).await??
+        tokio::task::spawn_blocking(move || stage_and_verify(&packed_file, &root, options))
+            .await??
     };
 
     let _unpack_guard = UNPACK_LOCK.lock().await;
@@ -1203,18 +1271,20 @@ async fn unpack_task(
     Ok(())
 }
 
-/// [`unpack_with_limits`] with the default [`UnpackLimits`].
+/// [`unpack_with_limits`] with the default [`UnpackOptions`].
 pub async fn unpack(packed_file: &Path, root_registry: &Path) -> Result<()> {
-    unpack_with_limits(packed_file, root_registry, UnpackLimits::default()).await
+    unpack_with_limits(packed_file, root_registry, UnpackOptions::default()).await
 }
 
 /// Unpack a pack file into the registry at `root_registry`, rejecting it if
-/// it expands to more than `limits`.
+/// it expands to more than the limits in `options` ([`UnpackLimits`] or
+/// [`UnpackOptions`]).
 pub async fn unpack_with_limits(
     packed_file: &Path,
     root_registry: &Path,
-    limits: UnpackLimits,
+    options: impl Into<UnpackOptions>,
 ) -> Result<()> {
+    let options = options.into();
     info!(
         "Unpacking file installations...\n
         Packed file: {}\n
@@ -1223,7 +1293,7 @@ pub async fn unpack_with_limits(
         root_registry.display()
     );
 
-    unpack_with_index(packed_file, root_registry, None, limits).await?;
+    unpack_with_index(packed_file, root_registry, None, options).await?;
 
     info!("The unpacking finished");
     Ok(())
@@ -1243,31 +1313,23 @@ mod tests {
         let src_dir = TempDir::new().unwrap();
         let dest_dir = TempDir::new().unwrap();
 
-        let file_path = src_dir.path().join("hello.txt");
+        fs::create_dir(src_dir.path().join("dist")).unwrap();
+        let file_path = src_dir.path().join("dist/hello.txt");
         {
             let mut f = File::create(&file_path).unwrap();
             f.write_all(b"hello from unpack test").unwrap();
         }
 
-        let sha_path = src_dir.path().join("hello.txt.sha256");
+        let sha_path = src_dir.path().join("dist/hello.txt.sha256");
         fs::write(
             &sha_path,
             sha256_line(b"hello from unpack test", "hello.txt"),
         )
         .unwrap();
 
-        let pack_file_path = src_dir.path().join("pack.tar");
-        {
-            let tar_file = File::create(&pack_file_path).unwrap();
-            let mut builder = tar::Builder::new(tar_file);
-            builder
-                .append_path_with_name(&file_path, "dist/hello.txt")
-                .unwrap();
-            builder
-                .append_path_with_name(&sha_path, "dist/hello.txt.sha256")
-                .unwrap();
-            builder.finish().unwrap();
-        }
+        let work = TempDir::new().unwrap();
+        let pack_file_path = work.path().join("pack.tar");
+        write_pack(src_dir.path(), &pack_file_path).unwrap();
 
         unpack(&pack_file_path, dest_dir.path())
             .await
@@ -1319,8 +1381,8 @@ mod tests {
         make_raw_pack(work, name, &refs)
     }
 
-    /// Build a pack tar the way `pack()` does (`append_dir_all(".", ..)`),
-    /// with exactly the given files.
+    /// Build a pack tar the way `pack()` does, with exactly the given files
+    /// (and the manifest listing them).
     fn make_raw_pack(work: &Path, name: &str, files: &[(&str, String)]) -> PathBuf {
         let src = work.join(format!("{name}-src"));
         for (rel, content) in files {
@@ -1329,9 +1391,7 @@ mod tests {
             fs::write(p, content).unwrap();
         }
         let pack = work.join(format!("{name}.tar"));
-        let mut builder = tar::Builder::new(File::create(&pack).unwrap());
-        builder.append_dir_all(".", &src).unwrap();
-        builder.finish().unwrap();
+        write_pack(&src, &pack).unwrap();
         pack
     }
 
@@ -1820,7 +1880,11 @@ mod tests {
         let err = assert_too_large(&pack, limits(MIB + sidecar - 1, MIB)).await;
         assert!(err.contains("--max-unpacked-size"), "{err}");
 
-        unpack_with_limits(&pack, root.path(), limits(MIB + sidecar, MIB))
+        let options = UnpackOptions {
+            limits: limits(MIB + sidecar, MIB),
+            allow_missing_manifest: true,
+        };
+        unpack_with_limits(&pack, root.path(), options)
             .await
             .unwrap();
         let data = fs::read(root.path().join("dist/sparse.bin")).unwrap();
@@ -2457,6 +2521,205 @@ mod tests {
         assert_eq!(manifest_url_to_rel("not a url"), None);
     }
 
+    // ---- Issue #107: the pack-level manifest ----
+
+    const INIT: &str = "rustup/dist/x86_64-unknown-linux-gnu/rustup-init";
+
+    /// `(path, content)` of every file entry of a tar, in order.
+    fn tar_files(pack: &Path) -> Vec<(String, Vec<u8>)> {
+        Archive::new(File::open(pack).unwrap())
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.header().entry_type().is_file())
+            .map(|mut e| {
+                let path = e.path().unwrap().to_string_lossy().into_owned();
+                let mut data = Vec::new();
+                e.read_to_end(&mut data).unwrap();
+                (path.trim_start_matches("./").to_string(), data)
+            })
+            .collect()
+    }
+
+    /// A tar with exactly `files`, in that order.
+    fn write_tar(path: &Path, files: &[(String, Vec<u8>)]) {
+        let mut builder = tar::Builder::new(File::create(path).unwrap());
+        for (rel, data) in files {
+            append_file(&mut builder, rel, data);
+        }
+        builder.finish().unwrap();
+    }
+
+    /// A realistic pack that also has the `rustup/dist` copy of
+    /// `rustup-init`, which no history file lists.
+    fn pack_with_init(work: &Path, name: &str) -> PathBuf {
+        realistic_pack(work, name, |f| {
+            f.push((INIT.into(), "init bytes".into()));
+            f.push((
+                format!("{INIT}.sha256"),
+                sha256_line(b"init bytes", "rustup-init"),
+            ));
+        })
+    }
+
+    /// Unpack a pack that lost the files matching `lost`:
+    ///
+    /// * cut off right before them, so without its manifest. This is
+    ///   rejected, but goes through unnoticed with the flag (as it did for
+    ///   every pack before #107);
+    /// * with its manifest. This is rejected even with the flag, and exactly
+    ///   the lost files are named.
+    async fn assert_loss_is_detected(lost: impl Fn(&str) -> bool) {
+        let work = TempDir::new().unwrap();
+        let mut files = tar_files(&pack_with_init(work.path(), "full"));
+        let manifest = files.pop().unwrap();
+        assert_eq!(manifest.0, PACK_MANIFEST);
+        let (gone, mut kept): (Vec<_>, Vec<_>) = files.into_iter().partition(|(rel, _)| lost(rel));
+        assert!(!gone.is_empty());
+        let allow = UnpackOptions {
+            allow_missing_manifest: true,
+            ..UnpackOptions::default()
+        };
+
+        // The same files with the lost ones last, cut off at their first
+        // tar header.
+        let pack = work.path().join("cut.tar");
+        let mut ordered = kept.clone();
+        ordered.extend(gone.iter().cloned());
+        ordered.push(manifest.clone());
+        write_tar(&pack, &ordered);
+        let cut = Archive::new(File::open(&pack).unwrap())
+            .entries()
+            .unwrap()
+            .nth(kept.len())
+            .unwrap()
+            .unwrap()
+            .raw_header_position();
+        File::options()
+            .write(true)
+            .open(&pack)
+            .unwrap()
+            .set_len(cut)
+            .unwrap();
+        let corrupt = assert_rejected_atomically(&pack).await;
+        assert_eq!(corrupt.0.len(), 1, "{corrupt}");
+        assert!(corrupt.0[0].starts_with(PACK_MANIFEST), "{corrupt}");
+        assert!(
+            corrupt.0[0].contains("--allow-missing-manifest"),
+            "{corrupt}"
+        );
+        let root = TempDir::new().unwrap();
+        unpack_with_limits(&pack, root.path(), allow).await.unwrap();
+
+        kept.push(manifest);
+        let pack = work.path().join("dropped.tar");
+        write_tar(&pack, &kept);
+        let corrupt = assert_rejected_atomically(&pack).await;
+        let mut gone: Vec<PathBuf> = gone.into_iter().map(|(rel, _)| rel.into()).collect();
+        gone.sort();
+        let expected: Vec<String> = gone
+            .iter()
+            .map(|rel| {
+                format!(
+                    "{}: listed in {PACK_MANIFEST} but missing from the pack",
+                    rel.display()
+                )
+            })
+            .collect();
+        assert_eq!(corrupt.0, expected);
+        let root = TempDir::new().unwrap();
+        let err = unpack_with_limits(&pack, root.path(), allow)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<CorruptPack>().is_some(), "{err:#}");
+        assert!(snapshot(root.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn losing_a_history_file_is_detected() {
+        assert_loss_is_detected(|rel| rel == HISTORY).await;
+    }
+
+    #[tokio::test]
+    async fn losing_rustup_init_with_its_sha256_is_detected() {
+        assert_loss_is_detected(|rel| rel.starts_with(INIT)).await;
+    }
+
+    #[tokio::test]
+    async fn losing_release_stable_is_detected() {
+        assert_loss_is_detected(|rel| rel == "rustup/release-stable.toml").await;
+    }
+
+    /// The last tar entry is the manifest and lists every other file, with
+    /// and without crates in the pack. It isn't copied into the registry.
+    #[tokio::test]
+    async fn manifest_is_the_last_entry_and_stays_out_of_the_registry() {
+        let work = TempDir::new().unwrap();
+        let toolchain = pack_with_init(work.path(), "toolchain");
+        let mixed = realistic_pack(work.path(), "mixed", |f| {
+            let index = serde_json::json!({
+                "name": "a", "vers": "1.0.0", "deps": [], "cksum": hex(b"crate a"),
+                "features": {}, "yanked": false,
+            });
+            f.push((format!("{CRATES_PACK_DIR}/index/1/a"), index.to_string()));
+            f.push((
+                format!("{CRATES_PACK_DIR}/crates/1/a-1.0.0.crate"),
+                "crate a".into(),
+            ));
+        });
+        for pack in [toolchain, mixed] {
+            let mut files = tar_files(&pack);
+            let (last, data) = files.pop().unwrap();
+            assert_eq!(last, PACK_MANIFEST);
+            let manifest: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            let expected: serde_json::Map<_, _> = files
+                .into_iter()
+                .map(|(rel, data)| (rel, hex(&data).into()))
+                .collect();
+            assert_eq!(manifest["files"], serde_json::Value::Object(expected));
+
+            let root = TempDir::new().unwrap();
+            unpack(&pack, root.path()).await.unwrap();
+            assert!(root.path().join(X86).is_file());
+            assert!(!root.path().join(PACK_MANIFEST).exists());
+        }
+    }
+
+    /// Files whose content nothing but the manifest vouches for, and files
+    /// that aren't in the manifest although their own checksum is fine.
+    #[tokio::test]
+    async fn changed_and_unlisted_files_are_rejected() {
+        let work = TempDir::new().unwrap();
+        let mut files = tar_files(&pack_with_init(work.path(), "a"));
+        let release = "rustup/release-stable.toml";
+        for (rel, data) in &mut files {
+            if rel == release {
+                data[0] ^= 1;
+            }
+        }
+        files.push((ARM.into(), b"arm cargo".to_vec()));
+        files.push((
+            format!("{ARM}.sha256"),
+            sha256_line(b"arm cargo", "arm").into_bytes(),
+        ));
+        let pack = work.path().join("changed.tar");
+        write_tar(&pack, &files);
+        let corrupt = assert_rejected_atomically(&pack).await;
+        assert_eq!(corrupt.0.len(), 3, "{corrupt}");
+        assert_eq!(
+            corrupt.0[0],
+            format!("{ARM}: not listed in {PACK_MANIFEST}")
+        );
+        assert_eq!(
+            corrupt.0[1],
+            format!("{ARM}.sha256: not listed in {PACK_MANIFEST}")
+        );
+        assert!(
+            corrupt.0[2].starts_with(&format!("{release}: SHA-256 mismatch")),
+            "{corrupt}"
+        );
+    }
+
     // ---- Issue #63: crates (and their index entries) in packs ----
 
     mod crates_in_packs {
@@ -2977,7 +3240,7 @@ mod tests {
                 let index = index.clone();
                 let root = root.path().to_path_buf();
                 tokio::spawn(async move {
-                    unpack_with_index(&pack, &root, Some(index), UnpackLimits::default()).await
+                    unpack_with_index(&pack, &root, Some(index), UnpackOptions::default()).await
                 })
             };
             for task in tasks {
