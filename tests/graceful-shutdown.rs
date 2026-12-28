@@ -4,10 +4,15 @@
 //! signal the process mid-request and check that the request still
 //! completes, that new connections are refused meanwhile, and that the
 //! process exits with status 0, for plain HTTP and TLS.
-#![cfg(unix)]
+//!
+//! The server binds port 0, and `/proc` tells which socket it listens on
+//! (#118). A port picked by the test beforehand could be taken by another
+//! process, and so could the server's port once it stops listening, so the
+//! tests never probe a port to find out whether the server is up or down.
+#![cfg(target_os = "linux")]
 
-use std::net::SocketAddr;
-use std::path::Path;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,13 +27,21 @@ use tokio_rustls::TlsConnector;
 struct Server {
     child: Child,
     addr: SocketAddr,
+    /// Inode of the socket the server listens on.
+    listener_inode: u64,
     token: String,
+    /// Where the server's stderr goes; shown if the test fails.
+    stderr_path: PathBuf,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let stderr = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
+            eprintln!("server stderr:\n{stderr}");
+        }
     }
 }
 
@@ -44,6 +57,14 @@ impl Server {
 
     fn is_running(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
+    }
+
+    /// Whether the server still has its listening socket open. Once it is
+    /// closed, the kernel refuses new connections to the server.
+    fn is_listening(&self) -> bool {
+        socket_inodes(self.child.id())
+            .expect("failed to list the server's open files")
+            .contains(&self.listener_inode)
     }
 
     /// Wait for the process to exit, failing after `limit`.
@@ -62,14 +83,47 @@ impl Server {
     }
 }
 
-/// A port that was free a moment ago (the server binds it right after; a
-/// collision would make startup fail loudly, not pass silently).
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Inodes of the sockets that process `pid` has open.
+fn socket_inodes(pid: u32) -> std::io::Result<Vec<u64>> {
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd"))?;
+    Ok(fds
+        .flatten()
+        .filter_map(|fd| {
+            let target = std::fs::read_link(fd.path()).ok()?;
+            let inode = target
+                .to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?;
+            inode.parse().ok()
+        })
+        .collect())
+}
+
+/// Address and inode of the IPv4 socket that process `pid` itself listens
+/// on, if any.
+///
+/// Right after a spawn, the child can still show the close-on-exec sockets it
+/// inherited from this process, so only call this once it is known to run its
+/// own code.
+fn listening_socket(pid: u32) -> Option<(SocketAddr, u64)> {
+    const TCP_LISTEN: &str = "0A";
+    let inodes = socket_inodes(pid).ok()?;
+    let table = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")).ok()?;
+    // Fields: sl, local_address, rem_address, st, queues, timer, retrnsmt,
+    // uid, timeout, inode.
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let inode = fields.get(9)?.parse().ok()?;
+        if fields[3] != TCP_LISTEN || !inodes.contains(&inode) {
+            return None;
+        }
+        // The address is the in-memory (network order) value printed as a
+        // native-endian integer; the port is in plain hex.
+        let (ip, port) = fields[1].split_once(':')?;
+        let ip = Ipv4Addr::from(u32::from_str_radix(ip, 16).ok()?.to_ne_bytes());
+        let port = u16::from_str_radix(port, 16).ok()?;
+        Some((SocketAddr::from((ip, port)), inode))
+    })
 }
 
 /// Write a self-signed certificate for `localhost` and its key into `dir`,
@@ -82,19 +136,35 @@ fn self_signed_cert(dir: &Path) -> Vec<u8> {
     cert.der().to_vec()
 }
 
-/// Start `crates-registry serve` on a free port and wait until it answers.
+/// Start `crates-registry serve` on a free port and wait until it listens.
 async fn start_server(root: &Path, tls: bool, extra_args: &[&str]) -> Server {
-    let port = free_port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    // Port 0: the kernel picks a free port as part of the bind.
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    try_start_server(root, bind, tls, extra_args)
+        .await
+        .unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// Start `crates-registry serve` on `bind` and wait until that very process
+/// listens. If it exits first, fails with its error output.
+async fn try_start_server(
+    root: &Path,
+    bind: SocketAddr,
+    tls: bool,
+    extra_args: &[&str],
+) -> Result<Server, String> {
+    let stderr_path = root.join("stderr.log");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_crates-registry"));
     cmd.arg("serve")
         .arg("--root-registry")
         .arg(root.join("registry"))
-        .args(["-b", &addr.to_string(), "-s", &addr.to_string()])
+        .args(["-b", &bind.to_string()])
+        // The tests don't use the URLs the server hands out.
+        .args(["--public-url", "http://registry.invalid"])
         .args(extra_args)
         .env_remove("REGISTRY_TOKEN")
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+        .stderr(std::fs::File::create(&stderr_path).unwrap());
     if tls {
         cmd.arg("--tls-cert")
             .arg(root.join("cert.pem"))
@@ -103,29 +173,41 @@ async fn start_server(root: &Path, tls: bool, extra_args: &[&str]) -> Server {
     }
     let mut server = Server {
         child: cmd.spawn().unwrap(),
-        addr,
+        addr: bind,
+        listener_inode: 0,
         token: String::new(),
+        stderr_path,
     };
 
     // The index (and the token file) exist before the port is bound, so
-    // once a connection is accepted the server is fully up.
+    // once the server listens it is fully up. The token file also shows that
+    // the child runs the server's code, see `listening_socket`.
+    let token_path = root.join("registry").join("token.txt");
     let start = Instant::now();
     loop {
-        assert!(server.is_running(), "server exited during startup");
-        if TcpStream::connect(addr).await.is_ok() {
-            break;
+        if let Some(status) = server.child.try_wait().unwrap() {
+            return Err(format!(
+                "server exited during startup ({status}): {}",
+                std::fs::read_to_string(&server.stderr_path).unwrap()
+            ));
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(60),
-            "server did not start"
-        );
+        if token_path.exists() {
+            if let Some((addr, inode)) = listening_socket(server.child.id()) {
+                server.addr = addr;
+                server.listener_inode = inode;
+                break;
+            }
+        }
+        if start.elapsed() >= Duration::from_secs(60) {
+            return Err("server did not start listening within 60s".to_string());
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    server.token = std::fs::read_to_string(root.join("registry").join("token.txt"))
+    server.token = std::fs::read_to_string(&token_path)
         .unwrap()
         .trim()
         .to_string();
-    server
+    Ok(server)
 }
 
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -206,9 +288,9 @@ async fn in_flight_request_survives_signal(tls: bool, signal: &str) {
     stream.flush().await.unwrap();
 
     server.signal(signal);
-    // New connections are refused once the signal has been handled...
+    // The server stops listening once the signal has been handled...
     let start = Instant::now();
-    while TcpStream::connect(server.addr).await.is_ok() {
+    while server.is_listening() {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "new connections must be refused once shutdown started"
@@ -223,6 +305,10 @@ async fn in_flight_request_survives_signal(tls: bool, signal: &str) {
 
     stream.write_all(rest).await.unwrap();
     stream.flush().await.unwrap();
+    // The server closes the connection after the response, instead of keeping
+    // it alive, so this reads to the end. A `Connection: close` header is not
+    // guaranteed: the listener is closed just before the open connections are
+    // told to shut down, and the response can be sent in between.
     let mut response = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
         .await
@@ -234,14 +320,29 @@ async fn in_flight_request_survives_signal(tls: bool, signal: &str) {
         "in-flight request must complete; got: {response}"
     );
     assert!(response.contains("\"errors\""), "{response}");
-    // Shutting down: the server closes the connection after the response.
-    assert!(
-        response.to_ascii_lowercase().contains("connection: close"),
-        "{response}"
-    );
 
     let status = server.wait_exit(Duration::from_secs(10)).await;
     assert!(status.success(), "server exited with {status}");
+}
+
+/// A server that can't bind its port fails the startup, and the process that
+/// has the port is neither mistaken for the server nor connected to (#118).
+#[tokio::test]
+async fn startup_fails_if_another_listener_has_the_port() {
+    let root = tempdir().unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+
+    let result = try_start_server(root.path(), other.local_addr().unwrap(), false, &[]).await;
+    let err = result.err().expect("startup must fail: the port is taken");
+    assert!(err.contains("server exited during startup"), "{err}");
+    assert!(err.contains("Address already in use"), "{err}");
+    let accepted = other.accept().map(|(_, peer)| peer);
+    assert_eq!(
+        accepted.unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "nothing may connect to the other listener"
+    );
 }
 
 #[tokio::test]
