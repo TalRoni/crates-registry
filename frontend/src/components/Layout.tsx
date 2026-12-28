@@ -12,6 +12,7 @@ export const Layout: FC = () => {
                     <Nav className="me-auto">
                         <Nav.Link as={Link} to="/">Home</Nav.Link>
                         <Nav.Link as={Link} to="/manage-installations">Manage Rust installations</Nav.Link>
+                        <Nav.Link as={Link} to="/search">Search crates</Nav.Link>
                     </Nav>
                 </Navbar.Collapse>
             </Container>
