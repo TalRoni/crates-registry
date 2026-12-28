@@ -295,7 +295,7 @@ chmod +x rustup-init
 This will let you install rustup the similarly following the steps from https://rustup.rs. This will also let you use rustup to keep your Rust installation updated in the future.
 
 ### Cargo
-Cargo also needs to be configured to point to the mirror. This can be done by adding the following lines to ~/.cargo/config (creating the file if it doesn't exist):
+Cargo also needs to be configured to point to the mirror. This can be done by adding the following lines to ~/.cargo/config.toml (creating the file if it doesn't exist):
 ```toml
 [source.my-mirror]
 registry = "http://crates.registry/git/index"
@@ -363,6 +363,9 @@ reads. Matching ignores case and the difference between `-` and `_`, and several
 empty query lists all crates; one over 256 bytes is rejected. `per_page` defaults to 10 and is capped at 100. The version shown is the highest one that
 isn't yanked (or the highest yanked one if all are). Descriptions are not part of the index, so they are neither
 searched nor shown.
+
+The web UI searches the same way under "Search crates", but asks for a name if the query is empty. It shows up to the
+first 100 matches and the total number, and a search can be shared by its URL (`http://<host>/#/search?q=my-crate`).
 
 ## Releasing / CD
 Pushing a git tag matching `v*.*.*` (e.g. `v0.1.4`) triggers the `Docker Publish CD` GitHub Actions workflow (`.github/workflows/docker-publish.yml`), which first runs the `compose-smoke` check (see [Contributing / CI](#contributing--ci)) and, only if it passes, builds the Docker image and publishes it to Docker Hub as `talroni/crates-registry`, tagged with both the version (without the leading `v`) and `latest`. Afterwards it copies `docs/docker-hub.md` to the overview on the Docker Hub page; if that fails, the release still succeeds.
