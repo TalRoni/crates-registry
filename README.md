@@ -295,7 +295,7 @@ chmod +x rustup-init
 This will let you install rustup the similarly following the steps from https://rustup.rs. This will also let you use rustup to keep your Rust installation updated in the future.
 
 ### Cargo
-Cargo also needs to be configured to point to the mirror. This can be done by adding the following lines to ~/.cargo/config (creating the file if it doesn't exist):
+Cargo also needs to be configured to point to the mirror. This can be done by adding the following lines to ~/.cargo/config.toml (creating the file if it doesn't exist):
 ```toml
 [source.my-mirror]
 registry = "http://crates.registry/git/index"

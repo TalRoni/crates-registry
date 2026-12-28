@@ -83,8 +83,8 @@ export const LoadPackedFile: FC = () => {
     <div className="ms-5">
       <div>You can import a new Rust toolchain using the pack command:</div>
       <Highlight className="text-start shell-session">
-        crates-registry pack --pack_file /path/to/dst.tar --platforms
-        x86_64-unknown-linux-gnu --rust-versions nightly-20-12-2022
+        crates-registry pack --pack-file /path/to/dst.tar --platforms
+        x86_64-unknown-linux-gnu --rust-versions nightly-2022-12-20
       </Highlight>
       <div className="pb-3">
         Run crates-registry pack --help for more information

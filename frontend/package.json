@@ -51,5 +51,8 @@
   },
   "resolutions": {
     "websocket-driver": "0.8.3"
+  },
+  "devDependencies": {
+    "smol-toml": "^1.9.1"
   }
 }

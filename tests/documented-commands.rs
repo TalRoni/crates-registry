@@ -1,5 +1,5 @@
-//! Guards the copy-paste commands in README.md and docker-compose.yml
-//! against drift from the real CLI (#59).
+//! Guards the copy-paste commands in README.md, docker-compose.yml and the web
+//! UI against drift from the real CLI (#59, #115).
 //!
 //! Every documented `crates-registry ...` invocation is extracted and run
 //! through `Cli::try_parse_from`, so a renamed/removed flag or subcommand
@@ -11,6 +11,7 @@ use crates_registry::{Cli, Commands};
 
 const README: &str = include_str!("../README.md");
 const COMPOSE: &str = include_str!("../docker-compose.yml");
+const PACK_PAGE: &str = include_str!("../frontend/src/components/LoadPackedFile.tsx");
 
 /// Placeholders used in the docs, replaced by a concrete value that parses.
 /// The compose interpolation of `CRATES_REGISTRY_SERVER_ADDR` comes first.
@@ -191,6 +192,32 @@ fn compose_commands() -> Vec<DocCommand> {
         .collect()
 }
 
+/// Extract the commands from the `<Highlight>` blocks of the web UI's pack
+/// page. JSX joins the lines of such a block with spaces.
+fn pack_page_commands() -> Vec<DocCommand> {
+    PACK_PAGE
+        .split("<Highlight")
+        .skip(1)
+        .map(|block| {
+            let (text, _) = block
+                .split_once('>')
+                .and_then(|(_, text)| text.split_once("</Highlight>"))
+                .expect("LoadPackedFile.tsx: <Highlight> without a closing tag");
+            let tokens = split(text);
+            assert_eq!(
+                tokens.first().map(String::as_str),
+                Some("crates-registry"),
+                "LoadPackedFile.tsx: expected a plain-text command in <Highlight>, got `{text}`"
+            );
+            DocCommand {
+                origin: format!("LoadPackedFile.tsx: {}", tokens.join(" ")),
+                args: tokens[1..].to_vec(),
+                published_container_port: None,
+            }
+        })
+        .collect()
+}
+
 /// Rust versions accepted by `pack --rust-versions`.
 ///
 /// Mirrors the channel forms understood by `src/rustup.rs` (`stable`,
@@ -310,6 +337,14 @@ fn compose_commands_parse() {
     commands.iter().for_each(check);
 }
 
+#[test]
+fn pack_page_commands_parse() {
+    let commands = pack_page_commands();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].args[0], "pack");
+    commands.iter().for_each(check);
+}
+
 /// The checks above must actually catch the drift reported in #59.
 #[test]
 fn detects_known_bad_commands() {
@@ -328,6 +363,15 @@ fn detects_known_bad_commands() {
             Some(80),
         ),
         ("serve --root-registry /registry -s <server ip>", None),
+        // As shown by the web UI before #115.
+        (
+            "pack --pack_file /p.tar --rust-versions nightly-2022-12-20",
+            None,
+        ),
+        (
+            "pack --pack-file /p.tar --rust-versions nightly-20-12-2022",
+            None,
+        ),
         (
             "pack --pack-file /p.tar --rust-versions=1.67.1,04-03-2023-nightly",
             None,
