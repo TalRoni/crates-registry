@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::slice::from_ref as slice_from_ref;
 use std::str::from_utf8 as str_from_utf8;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use anyhow::ensure;
@@ -302,8 +303,12 @@ fn parse_u32(bytes: &mut Bytes) -> Result<u32> {
 const MAX_CRATE_UNPACKED_SIZE: u64 = 512 * 1024 * 1024;
 
 /// Upper bound on the size of a crate's `Cargo.toml`, which (unlike the
-/// rest of the archive) is read into memory to be parsed.
-const MAX_CRATE_MANIFEST_SIZE: u64 = 10 * 1024 * 1024;
+/// rest of the archive) is read into memory to be parsed. Parsing can take
+/// about 500 times the manifest's size in memory (many short dotted keys).
+/// Real manifests are far smaller, except for some 2023 releases of icon
+/// crates with a feature per icon: up to 490 KiB for `yew_icons`, but 1.5 MB
+/// for `icondata`, which is refused (see issue #120).
+const MAX_CRATE_MANIFEST_SIZE: u64 = 512 * 1024;
 
 /// Upper bound on the number of bytes read to get from the end of one
 /// entry's contents to the start of the next one's. Besides the headers,
@@ -317,7 +322,54 @@ const MAX_ENTRY_METADATA_SIZE: u64 = 64 * 1024;
 /// validations run at a time; further publishes wait (see issue #92).
 const MAX_CONCURRENT_VALIDATIONS: usize = 4;
 
-static VALIDATION_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_VALIDATIONS);
+/// Each publish holds its request body (up to 20 MiB), and its parsed
+/// metadata once its validation has started, until it is stored. So only
+/// this many are admitted at a time, whether they are being validated, are
+/// being stored or wait for either (see issue #120).
+const MAX_PENDING_PUBLISHES: usize = 16;
+
+/// How long a publish may wait for its validation to start.
+const MAX_VALIDATION_WAIT: Duration = Duration::from_secs(30);
+
+/// Limits the publishes a server works on at a time.
+pub(crate) struct PublishQueue {
+    /// One permit per admitted publish.
+    slots: Arc<Semaphore>,
+    /// One permit per running validation.
+    validations: Arc<Semaphore>,
+    max_wait: Duration,
+}
+
+impl Default for PublishQueue {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(MAX_PENDING_PUBLISHES)),
+            validations: Arc::new(Semaphore::new(MAX_CONCURRENT_VALIDATIONS)),
+            max_wait: MAX_VALIDATION_WAIT,
+        }
+    }
+}
+
+/// The publish was refused, with nothing written, because the server is
+/// working on too many others.
+///
+/// Mapped to `503 Service Unavailable` with `Retry-After` (and a
+/// cargo-format JSON error body) by the server's rejection handler.
+#[derive(Debug)]
+pub(crate) struct Busy(&'static str);
+
+impl Busy {
+    /// Value of the `Retry-After` header, in seconds.
+    pub(crate) const RETRY_AFTER_SECS: u64 = 5;
+}
+
+impl Display for Busy {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
 
 /// A `Read` adapter failing once more than `remaining` bytes have been
 /// read through it, or more than `metadata_budget` bytes since that was
@@ -449,8 +501,10 @@ fn validate_crate_tarball_with_limit(
             );
             ensure!(
                 entry.size() <= MAX_CRATE_MANIFEST_SIZE,
-                "`{}` in crate file is too large",
-                manifest_path.display()
+                "`{}` in crate file is too large ({} bytes, the limit is {})",
+                manifest_path.display(),
+                entry.size(),
+                MAX_CRATE_MANIFEST_SIZE
             );
             let mut contents = String::new();
             entry.read_to_string(&mut contents).with_context(|| {
@@ -682,12 +736,29 @@ pub(crate) fn rollback_publish(
 ///
 /// The read-check-write-commit sequence runs under the index's publish
 /// lock, and on failure all file system changes are rolled back (see
-/// issue #43).
+/// issue #43). Fails with [`Busy`] if `queue` is full or does not move on.
 // Note that in here we leak paths in errors. Right now that's by
 // design, but if we ever were to change our security model and assume
 // bad-faith actors attempting to publish and do other things, that may
 // not be so wise.
-pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &Path) -> Result<()> {
+pub(crate) async fn publish_crate(
+    mut body: Bytes,
+    index: Arc<Index>,
+    crates_folder: &Path,
+    queue: &PublishQueue,
+) -> Result<()> {
+    // Held until the crate is stored, even if the client disconnects.
+    let slot = queue
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Busy("too many publishes are in progress, retry later"))?;
+    // Wait before parsing anything, so that a waiting publish holds no more
+    // than its body.
+    let permit = tokio::time::timeout(queue.max_wait, queue.validations.clone().acquire_owned())
+        .await
+        .map_err(|_| Busy("the publish waited too long for other publishes, retry later"))??;
+
     let json_length = parse_u32(&mut body)
         .context("failed to read JSON length")?
         .try_into()
@@ -722,19 +793,18 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
     // Reject corrupt or mismatched crates before anything is written
     // (issue #65). Decompressing is CPU-bound, so keep it off the async
     // worker threads.
-    {
+    let slot = {
         let data = data.clone();
         let (name, vers) = (crate_name.clone(), crate_vers.clone());
-        let permit = VALIDATION_PERMITS.acquire().await?;
         tokio::task::spawn_blocking(move || {
             // Held until the work is done, even if the client disconnects.
             let _permit = permit;
-            validate_crate_tarball(&data, &name, &vers)
+            validate_crate_tarball(&data, &name, &vers).map(|()| slot)
         })
         .await
         .context("crate validation task failed")?
-        .context("invalid crate file")?;
-    }
+        .context("invalid crate file")?
+    };
 
     let entry = Entry::from((metadata, data.deref()));
 
@@ -746,14 +816,10 @@ pub async fn publish_crate(mut body: Bytes, index: Arc<Index>, crates_folder: &P
     // warp drops this future, and we must not be cancelled half-way
     // between writing the index file and committing it (or rolling back).
     let crates_folder = crates_folder.to_path_buf();
-    crate::critical::spawn(store_crate(
-        index,
-        crates_folder,
-        crate_name,
-        crate_vers,
-        entry,
-        data,
-    ))
+    crate::critical::spawn(async move {
+        let _slot = slot;
+        store_crate(index, crates_folder, crate_name, crate_vers, entry, data).await
+    })
     .await
     .context("publish task failed")?
 }
@@ -2128,6 +2194,11 @@ mod tests {
             metadata[key] = value.clone();
         }
         raw_publish_body(&metadata, &crate_tarball(name, vers, payload))
+    }
+
+    /// [`super::publish_crate`] with a queue of its own.
+    async fn publish_crate(body: Bytes, index: Arc<Index>, crates_folder: &Path) -> Result<()> {
+        super::publish_crate(body, index, crates_folder, &PublishQueue::default()).await
     }
 
     struct Registry {
@@ -4190,13 +4261,21 @@ mod tests {
         assert_eq!(MAX_CRATE_UNPACKED_SIZE, 512 * 1024 * 1024);
     }
 
-    #[test]
-    fn oversized_manifest_is_rejected() {
+    #[tokio::test]
+    async fn oversized_manifest_is_rejected() {
         let mut manifest = b"[package]\nname = \"big\"\nversion = \"1.0.0\"\n".to_vec();
-        manifest.resize(MAX_CRATE_MANIFEST_SIZE as usize + 1, b'\n');
+        manifest.resize(MAX_CRATE_MANIFEST_SIZE as usize, b'\n');
         let data = test_support::tarball(&[("big-1.0.0/Cargo.toml".to_string(), &manifest)]);
-        let err = validate_crate_tarball(&data, "big", "1.0.0").unwrap_err();
-        assert!(err.to_string().contains("is too large"), "{:#}", err);
+        validate_crate_tarball(&data, "big", "1.0.0").unwrap();
+
+        manifest.push(b'\n');
+        let data = test_support::tarball(&[("big-1.0.0/Cargo.toml".to_string(), &manifest)]);
+        let chain = assert_publish_rejected("big", "1.0.0", &data).await;
+        assert!(
+            chain.contains("is too large (524289 bytes, the limit is 524288)"),
+            "{}",
+            chain
+        );
     }
 
     // Regression tests for issue #92: `tar` reads long names, long links
@@ -4300,16 +4379,41 @@ mod tests {
         }
     }
 
+    /// Publish `name`@`1.0.0` through `queue`.
+    async fn publish_queued(registry: &Registry, queue: &PublishQueue, name: &str) -> Result<()> {
+        super::publish_crate(
+            publish_body(name, "1.0.0", b"x"),
+            registry.index.clone(),
+            &registry.crates,
+            queue,
+        )
+        .await
+    }
+
+    /// Check that `result` is a [`Busy`] error and that nothing was written.
+    fn assert_busy(registry: &Registry, head_before: git2::Oid, result: Result<()>) {
+        let err = result.unwrap_err();
+        assert!(err.downcast_ref::<Busy>().is_some(), "{:#}", err);
+        assert_eq!(registry.head(), head_before);
+        assert_eq!(
+            Registry::files_in(registry.index.root()),
+            vec![".git".to_string(), "config.json".to_string()]
+        );
+        assert!(!registry.crates.exists());
+    }
+
     #[tokio::test]
     async fn concurrent_validations_are_bounded() {
         let registry = Registry::new().await;
-        let permits = VALIDATION_PERMITS
+        let queue = PublishQueue::default();
+        let permits = queue
+            .validations
             .acquire_many(MAX_CONCURRENT_VALIDATIONS as u32)
             .await
             .unwrap();
-        let publish = registry.publish("queued", "1.0.0", b"x");
+        let publish = publish_queued(&registry, &queue, "queued");
         tokio::pin!(publish);
-        tokio::time::timeout(std::time::Duration::from_secs(1), &mut publish)
+        tokio::time::timeout(Duration::from_secs(1), &mut publish)
             .await
             .expect_err("publish must wait for a validation permit");
         assert!(!registry.index_file("queued").exists());
@@ -4317,6 +4421,111 @@ mod tests {
         drop(permits);
         publish.await.unwrap();
         assert_eq!(registry.versions("queued"), vec!["1.0.0".to_string()]);
+    }
+
+    // Regression tests for issue #120: the number of admitted publishes and
+    // the time they wait must be bounded.
+
+    #[tokio::test]
+    async fn publish_beyond_the_queue_bound_is_refused() {
+        let registry = Registry::new().await;
+        let head = registry.head();
+        let queue = PublishQueue::default();
+        let permits = queue
+            .validations
+            .acquire_many(MAX_CONCURRENT_VALIDATIONS as u32)
+            .await
+            .unwrap();
+        let names: Vec<_> = (0..MAX_PENDING_PUBLISHES)
+            .map(|i| format!("queued{i}"))
+            .collect();
+        let mut waiting =
+            futures::future::join_all(names.iter().map(|n| publish_queued(&registry, &queue, n)));
+        // The first poll takes the slots; no validation can start.
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        assert_busy(
+            &registry,
+            head,
+            publish_queued(&registry, &queue, "refused").await,
+        );
+
+        drop(permits);
+        for result in waiting.await {
+            result.unwrap();
+        }
+        // All slots are free again.
+        assert_eq!(queue.slots.available_permits(), MAX_PENDING_PUBLISHES);
+        publish_queued(&registry, &queue, "refused").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publish_waiting_too_long_is_refused() {
+        let registry = Registry::new().await;
+        let head = registry.head();
+        let queue = PublishQueue {
+            max_wait: Duration::from_millis(50),
+            ..PublishQueue::default()
+        };
+        let _permits = queue
+            .validations
+            .acquire_many(MAX_CONCURRENT_VALIDATIONS as u32)
+            .await
+            .unwrap();
+        assert_busy(
+            &registry,
+            head,
+            publish_queued(&registry, &queue, "slow").await,
+        );
+        assert_eq!(queue.slots.available_permits(), MAX_PENDING_PUBLISHES);
+    }
+
+    /// A publish whose client disconnects (so its future is dropped) keeps
+    /// its validation permit and its slot until the validation has ended.
+    #[test]
+    fn disconnected_publish_keeps_its_permits_until_validation_ends() {
+        // The only blocking thread is kept busy, so the validation cannot
+        // end before `unblock` is used.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let registry = Registry::new().await;
+            let head = registry.head();
+            let queue = PublishQueue::default();
+            let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+
+            {
+                let publish = publish_queued(&registry, &queue, "gone");
+                tokio::pin!(publish);
+                assert!(futures::poll!(&mut publish).is_pending());
+            }
+            let free = || {
+                (
+                    queue.validations.available_permits(),
+                    queue.slots.available_permits(),
+                )
+            };
+            assert_eq!(
+                free(),
+                (MAX_CONCURRENT_VALIDATIONS - 1, MAX_PENDING_PUBLISHES - 1)
+            );
+
+            unblock.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while free() != (MAX_CONCURRENT_VALIDATIONS, MAX_PENDING_PUBLISHES) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the permits must be released once the validation has ended");
+            assert_eq!(registry.head(), head);
+        });
     }
 
     #[test]
