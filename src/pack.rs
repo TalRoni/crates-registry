@@ -2726,7 +2726,9 @@ mod tests {
         use super::*;
         use crate::pack_crates::CrateConflict;
         use crate::publish::test_support::publish_body;
-        use crate::publish::{crate_file_name, crate_path, index_file_name, publish_crate};
+        use crate::publish::{
+            crate_file_name, crate_path, index_file_name, publish_crate, PublishQueue,
+        };
         use git2::Repository;
         use std::collections::BTreeMap;
 
@@ -3232,6 +3234,7 @@ mod tests {
                         publish_body("racy", &format!("2.0.{i}"), format!("pub {i}").as_bytes()),
                         index,
                         &crates_folder,
+                        &PublishQueue::default(),
                     )
                     .await
                 }));
@@ -3409,6 +3412,7 @@ mod tests {
                         publish_body("locked", "1.0.0", b"locked"),
                         index,
                         &crates_folder,
+                        &PublishQueue::default(),
                     )
                     .await
                 })

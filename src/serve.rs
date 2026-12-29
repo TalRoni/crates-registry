@@ -47,11 +47,15 @@ use crate::publish::is_valid_crate_name;
 use crate::publish::is_valid_crate_version;
 use crate::publish::migrate_legacy_paths;
 use crate::publish::publish_crate;
+use crate::publish::Busy;
+use crate::publish::PublishQueue;
 use crate::search::search_route;
 use crate::serve_frontend;
 use crate::sparse_index::sparse_index;
 use crate::yank::set_yanked;
 use crate::yank::NotFound;
+use warp::http::header::RETRY_AFTER;
+use warp::http::HeaderValue;
 use warp::http::Request;
 use warp::http::StatusCode;
 use warp::http::Uri;
@@ -530,6 +534,7 @@ pub async fn serve_with_limits_and_shutdown(
         })
         .with(warp::trace::request());
 
+    let publish_queue = Arc::new(PublishQueue::default());
     let publish = warp::path("api")
         .and(warp::path("v1"))
         .and(warp::path("crates"))
@@ -544,9 +549,10 @@ pub async fn serve_with_limits_and_shutdown(
         .and_then(move |body| {
             let index = git_index.clone();
             let crates_folder = crates_folder.clone();
+            let queue = publish_queue.clone();
             async move {
                 response(
-                    publish_crate(body, index, crates_folder.as_path())
+                    publish_crate(body, index, crates_folder.as_path(), &queue)
                         .await
                         .map(|()| String::new()),
                 )
@@ -1021,6 +1027,18 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
         // Unknown crate/version (e.g. yank of a version that was never
         // published).
         (StatusCode::NOT_FOUND, RegistryErrors::from(error))
+    } else if let Some(ServerError(error)) = err
+        .find::<ServerError>()
+        .filter(|ServerError(error)| error.downcast_ref::<Busy>().is_some())
+    {
+        let mut resp = reply::with_status(
+            reply::json(&RegistryErrors::from(error)),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .into_response();
+        resp.headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(Busy::RETRY_AFTER_SECS));
+        return Ok(resp);
     } else if let Some(ServerError(error)) = err.find::<ServerError>() {
         // Errors from `response()` callers are mostly validation/parsing
         // errors from client-supplied input, so we map them to 400 rather
@@ -1076,7 +1094,7 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
         )
     };
 
-    Ok(reply::with_status(reply::json(&errors), status))
+    Ok(reply::with_status(reply::json(&errors), status).into_response())
 }
 
 #[cfg(test)]
