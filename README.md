@@ -274,6 +274,20 @@ $ crates-registry serve --root-registry /registry --max-connections 512
   which also closes keep-alive connections that stay idle for 30 seconds
   between requests. TLS handshakes must finish within 10 seconds.
 
+#### Publish limits
+Publishing needs the token, but a broken client retrying in a loop must not be
+able to exhaust the server's memory either:
+- The server works on at most 16 publishes at a time and validates at most 4 of
+  them at once. Further publishes, and those waiting more than 30 seconds for
+  their validation to start, get `503 Service Unavailable` with a `Retry-After`
+  header and a cargo-format error; nothing is written, so they can simply be
+  retried. Validated publishes count towards the 16 until they are stored, so a
+  long `unpack` into the same registry, which they wait for, can cause this too.
+- A publish request may be at most 20 MiB, and the crate's (normalized)
+  `Cargo.toml` at most 512 KiB.
+
+These limits are not configurable.
+
 ## Configuring your environment
 Once you have a server set up and running, it's time to tell your rust components to use it.
 

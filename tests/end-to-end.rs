@@ -636,6 +636,108 @@ async fn publish_of_corrupt_crate_is_rejected_with_400() {
     assert!(!reg_root.path().join("crates/co").exists());
 }
 
+/// Of one publish more than the server admits at a time, one is refused with
+/// a cargo-format 503 and `Retry-After` (issue #120), and writes nothing.
+#[tokio::test]
+async fn publish_beyond_the_queue_bound_gets_503() {
+    use std::os::unix::io::AsRawFd as _;
+
+    /// `MAX_PENDING_PUBLISHES` in `src/publish.rs`.
+    const ADMITTED: usize = 16;
+
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+    let client = reqwest::Client::new();
+    // Also waits until the server has set up (and unlocked) the index.
+    client
+        .get(format!("http://{addr}/index/config.json"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Hold the index lock, so that no admitted publish can finish.
+    let lock_path = reg_root
+        .path()
+        .join("index/.git/crates-registry-index.lock");
+    let lock = OpenOptions::new().write(true).open(lock_path).unwrap();
+    // Blocks only while a child process just started by another test still
+    // has the server's (closed) lock file open.
+    // SAFETY: `lock` keeps the file descriptor open during the call.
+    let ret = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
+
+    let (tx, mut responses) = tokio::sync::mpsc::unbounded_channel();
+    for i in 0..=ADMITTED {
+        let name = format!("queued{i}");
+        let manifest = format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n");
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(
+            &mut header,
+            format!("{name}-1.0.0/Cargo.toml"),
+            manifest.as_bytes(),
+        )
+        .unwrap();
+        let data = tar.into_inner().unwrap().finish().unwrap();
+        let json = serde_json::json!({
+            "name": name, "vers": "1.0.0", "deps": [], "features": {},
+            "authors": [], "keywords": [], "categories": [], "badges": {},
+        })
+        .to_string();
+        let mut body = Vec::new();
+        body.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        body.extend_from_slice(json.as_bytes());
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(&data);
+        let request = client
+            .put(format!("http://{addr}/api/v1/crates/new"))
+            .header("Authorization", format!("Bearer {token}"))
+            .body(body);
+        let tx = tx.clone();
+        spawn(async move {
+            let _ = tx.send((name, request.send().await.unwrap()));
+        });
+    }
+    drop(tx);
+
+    let timeout = std::time::Duration::from_secs(60);
+    let (refused, response) = tokio::time::timeout(timeout, responses.recv())
+        .await
+        .expect("no publish was refused")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "5");
+    let errors: serde_json::Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(
+        errors["errors"][0]["detail"],
+        "too many publishes are in progress, retry later"
+    );
+
+    drop(lock);
+    let mut stored = 0;
+    while let Some((name, response)) = tokio::time::timeout(timeout, responses.recv())
+        .await
+        .unwrap()
+    {
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        stored += 1;
+    }
+    assert_eq!(stored, ADMITTED);
+    let index_dir = reg_root.path().join("index/qu/eu");
+    assert!(index_dir.is_dir());
+    assert!(!index_dir.join(&refused).exists());
+    assert!(!reg_root
+        .path()
+        .join(format!("crates/qu/eu/{refused}-1.0.0.crate"))
+        .exists());
+}
+
 /// Build an in-memory pack tar with the given `(path, content)` entries and
 /// the manifest listing them.
 fn pack_tar(files: &[(&str, &[u8])]) -> Vec<u8> {
