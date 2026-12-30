@@ -49,6 +49,8 @@ use crate::publish::migrate_legacy_paths;
 use crate::publish::publish_crate;
 use crate::publish::Busy;
 use crate::publish::PublishQueue;
+use crate::publish_body::BodyLimiter;
+use crate::publish_body::BodyTimeout;
 use crate::search::search_route;
 use crate::serve_frontend;
 use crate::sparse_index::sparse_index;
@@ -534,6 +536,7 @@ pub async fn serve_with_limits_and_shutdown(
         })
         .with(warp::trace::request());
 
+    let publish_bodies = Arc::new(BodyLimiter::default());
     let publish_queue = Arc::new(PublishQueue::default());
     let publish = warp::path("api")
         .and(warp::path("v1"))
@@ -545,7 +548,18 @@ pub async fn serve_with_limits_and_shutdown(
         .and(warp::body::content_length_limit(20 * 1024 * 1024))
         // We cap total body size to 20 MiB to have some upper bound. At the
         // time of last check, crates.io employed a limit of 10 MiB.
-        .and(warp::body::bytes())
+        // Only a limited number of bodies is read at a time (#126), so this
+        // must come after all checks that don't need the body.
+        .and(warp::body::stream())
+        .and_then(move |body| {
+            let bodies = publish_bodies.clone();
+            async move {
+                bodies
+                    .read(body)
+                    .await
+                    .map_err(|err| warp::reject::custom(ServerError(err)))
+            }
+        })
         .and_then(move |body| {
             let index = git_index.clone();
             let crates_folder = crates_folder.clone();
@@ -1039,6 +1053,11 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
         resp.headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from(Busy::RETRY_AFTER_SECS));
         return Ok(resp);
+    } else if let Some(ServerError(error)) = err
+        .find::<ServerError>()
+        .filter(|ServerError(error)| error.is::<BodyTimeout>())
+    {
+        (StatusCode::REQUEST_TIMEOUT, RegistryErrors::from(error))
     } else if let Some(ServerError(error)) = err.find::<ServerError>() {
         // Errors from `response()` callers are mostly validation/parsing
         // errors from client-supplied input, so we map them to 400 rather

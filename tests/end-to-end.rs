@@ -738,6 +738,91 @@ async fn publish_beyond_the_queue_bound_gets_503() {
         .exists());
 }
 
+/// Start a publish on a new connection and wait for the first response line.
+/// With `Expect: 100-continue`, that is `100 Continue` as soon as the server
+/// reads the body, of which nothing is sent.
+async fn start_publish(
+    addr: SocketAddr,
+    auth: &str,
+) -> (tokio::io::BufReader<tokio::net::TcpStream>, String) {
+    use tokio::io::AsyncBufReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "PUT /api/v1/crates/new HTTP/1.1\r\nHost: {addr}\r\n{auth}\
+         Content-Length: 4\r\nExpect: 100-continue\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut line = String::new();
+    let timeout = std::time::Duration::from_secs(60);
+    tokio::time::timeout(timeout, reader.read_line(&mut line))
+        .await
+        .expect("no response")
+        .unwrap();
+    (reader, line.trim_end().to_string())
+}
+
+/// The server reads a limited number of publish bodies at a time (#126).
+/// Further publishes get a 503 without their body being read, and a request
+/// without the token doesn't count.
+#[tokio::test]
+async fn publish_bodies_beyond_the_limit_are_not_read() {
+    use tokio::io::AsyncBufReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    /// `MAX_BUFFERED_BODIES` in `src/publish_body.rs`.
+    const BODIES: usize = 20;
+
+    let (_handle, _reg_root, addr, token) = serve_registry().await;
+    let auth = format!("Authorization: Bearer {token}\r\n");
+
+    let mut publishes = Vec::new();
+    for _ in 0..BODIES {
+        let (publish, status) = start_publish(addr, &auth).await;
+        assert_eq!(status, "HTTP/1.1 100 Continue");
+        publishes.push(publish);
+    }
+
+    let (mut refused, status) = start_publish(addr, &auth).await;
+    assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        refused.read_line(&mut line).await.unwrap();
+        if line.trim_end().is_empty() {
+            break;
+        }
+        headers.push(line.trim_end().to_ascii_lowercase());
+    }
+    assert!(
+        headers.contains(&"retry-after: 5".to_string()),
+        "{headers:?}"
+    );
+
+    // Refused for the missing token, not for the limit.
+    let (_, status) = start_publish(addr, "").await;
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
+
+    // A client that disconnects makes room for another one.
+    drop(publishes.pop());
+    let (publish, status) = start_publish(addr, &auth).await;
+    assert_eq!(status, "HTTP/1.1 100 Continue");
+    publishes.push(publish);
+
+    // So does one that is done, here with an invalid publish.
+    let mut done = publishes.pop().unwrap();
+    done.get_mut().write_all(&[0; 4]).await.unwrap();
+    let mut line = String::new();
+    while !line.starts_with("HTTP/1.1 400") {
+        line.clear();
+        assert_ne!(done.read_line(&mut line).await.unwrap(), 0, "no response");
+    }
+    let (_publish, status) = start_publish(addr, &auth).await;
+    assert_eq!(status, "HTTP/1.1 100 Continue");
+}
+
 /// Build an in-memory pack tar with the given `(path, content)` entries and
 /// the manifest listing them.
 fn pack_tar(files: &[(&str, &[u8])]) -> Vec<u8> {

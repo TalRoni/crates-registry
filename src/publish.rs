@@ -322,11 +322,12 @@ const MAX_ENTRY_METADATA_SIZE: u64 = 64 * 1024;
 /// validations run at a time; further publishes wait (see issue #92).
 const MAX_CONCURRENT_VALIDATIONS: usize = 4;
 
-/// Each publish holds its request body (up to 20 MiB), and its parsed
+/// Each publish holds its request body (up to 20 MiB, see also
+/// [`BodyLimiter`](crate::publish_body::BodyLimiter)), and its parsed
 /// metadata once its validation has started, until it is stored. So only
 /// this many are admitted at a time, whether they are being validated, are
 /// being stored or wait for either (see issue #120).
-const MAX_PENDING_PUBLISHES: usize = 16;
+pub(crate) const MAX_PENDING_PUBLISHES: usize = 16;
 
 /// How long a publish may wait for its validation to start.
 const MAX_VALIDATION_WAIT: Duration = Duration::from_secs(30);
@@ -356,7 +357,7 @@ impl Default for PublishQueue {
 /// Mapped to `503 Service Unavailable` with `Retry-After` (and a
 /// cargo-format JSON error body) by the server's rejection handler.
 #[derive(Debug)]
-pub(crate) struct Busy(&'static str);
+pub(crate) struct Busy(pub(crate) &'static str);
 
 impl Busy {
     /// Value of the `Retry-After` header, in seconds.
