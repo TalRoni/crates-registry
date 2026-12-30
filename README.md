@@ -278,9 +278,12 @@ $ crates-registry serve --root-registry /registry \
 - `--http2-idle-timeout` (seconds, default 60, at least 30; also
   `REGISTRY_HTTP2_IDLE_TIMEOUT`): HTTP/2 connections without a request in
   progress for this long are closed with GOAWAY, also if the client answers
-  PINGs. Clients reconnect for their next request. Requests in progress are
-  not cut off, however long they take, as long as the client answers PINGs
-  (see below). A client that doesn't complete the shutdown is disconnected at
+  PINGs. Clients reconnect for their next request. A request still waiting
+  for its response is not cut off by this timeout, but a response whose client
+  stops reading can be cut off (after about 120 seconds with the default),
+  even if the client answers PINGs. This timeout is not a defense against
+  hostile clients, which can evade it; the per-address limit on connections
+  is. A client that doesn't complete the shutdown is disconnected at
   most another 60 seconds (or `--http2-idle-timeout` if that is longer) later.
 - HTTP/2 connections are sent a keep-alive PING after 20 seconds without
   traffic from the client and closed if it is not acknowledged within
@@ -297,6 +300,11 @@ $ crates-registry serve --root-registry /registry \
 the address their connection comes from; IPv6 addresses count per /64 prefix,
 since one host usually has a whole /64. `X-Forwarded-For` and similar headers
 are not used.
+
+**Upgrading:** clients behind one address now share a limit. With the default
+global limits, all of them together could previously use 512 connections and
+16 git processes; they now get 256 and 8. To keep the old behaviour, start the
+server with `--max-connections-per-ip 0 --git-max-concurrent-per-ip 0`.
 
 Raise or disable (`0`) both when many clients share one address: behind NAT,
 behind a reverse proxy, or in a container whose published ports hide the
