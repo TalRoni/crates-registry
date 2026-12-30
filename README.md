@@ -230,6 +230,10 @@ $ crates-registry serve --root-registry /registry \
   concurrent `git http-backend` processes. Further requests get
   `503 Service Unavailable` with a `Retry-After` header; git and cargo
   report the error and can simply be retried.
+- `--git-max-concurrent-per-ip` (default: half of `--git-max-concurrent`,
+  rounded up): the same for the processes of a single client address, so that
+  one host can't take all of them. `0` disables it; see
+  [Limits per client address](#limits-per-client-address).
 - `--git-max-body-size` (bytes, default 10 MiB): maximum request body size.
   Larger requests get `413 Payload Too Large` and their process is killed.
   Request bodies are only fetch negotiations, which are small.
@@ -251,10 +255,12 @@ which is registered as a child subreaper so adding `docker run --init` is
 harmless; with another image, add `--init`.
 
 #### Connection limits
-Idle, dead or deliberately slow clients must not be able to hold connections
-until the server runs out of file descriptors:
+These limits keep idle, dead or deliberately slow clients from piling up
+connections until the server runs out of file descriptors, and a single host
+from taking all connections:
 ```bash
-$ crates-registry serve --root-registry /registry --max-connections 512
+$ crates-registry serve --root-registry /registry \
+    --max-connections 512 --max-connections-per-ip 256 --http2-idle-timeout 60
 ```
 - `--max-connections` (default 512, at least 1; also settable through the
   `REGISTRY_MAX_CONNECTIONS` environment variable): maximum number of
@@ -265,6 +271,17 @@ $ crates-registry serve --root-registry /registry --max-connections 512
   connections close. Keep it well below the process' open-file limit
   (`ulimit -n`, often 1024), leaving room for the files and `git` processes
   the server uses itself.
+- `--max-connections-per-ip` (default: half of `--max-connections`, rounded
+  up; also `REGISTRY_MAX_CONNECTIONS_PER_IP`): the same for the connections of
+  a single client address. `0` disables it; see
+  [Limits per client address](#limits-per-client-address).
+- `--http2-idle-timeout` (seconds, default 60, at least 30; also
+  `REGISTRY_HTTP2_IDLE_TIMEOUT`): HTTP/2 connections without a request in
+  progress for this long are closed with GOAWAY, also if the client answers
+  PINGs. Clients reconnect for their next request. Requests in progress are
+  not cut off, however long they take, as long as the client answers PINGs
+  (see below). A client that doesn't complete the shutdown is disconnected at
+  most another 60 seconds (or `--http2-idle-timeout` if that is longer) later.
 - HTTP/2 connections are sent a keep-alive PING after 20 seconds without
   traffic from the client and closed if it is not acknowledged within
   another 20 seconds, so dead or silent peers don't hold a connection
@@ -272,7 +289,32 @@ $ crates-registry serve --root-registry /registry --max-connections 512
   (streams), with request headers of up to 16 KiB.
 - HTTP/1.1 clients must send a complete request head within 30 seconds,
   which also closes keep-alive connections that stay idle for 30 seconds
-  between requests. TLS handshakes must finish within 10 seconds.
+  between requests, and connections on which the client never sends anything.
+  TLS handshakes must finish within 10 seconds.
+
+#### Limits per client address
+`--max-connections-per-ip` and `--git-max-concurrent-per-ip` count clients by
+the address their connection comes from; IPv6 addresses count per /64 prefix,
+since one host usually has a whole /64. `X-Forwarded-For` and similar headers
+are not used.
+
+Raise or disable (`0`) both when many clients share one address: behind NAT,
+behind a reverse proxy, or in a container whose published ports hide the
+client's address (e.g. Docker Desktop or rootless Docker). An IPv6 network
+using a single /64 also counts as one address. All of these clients together
+otherwise only get half of the connections and git processes. Behind a reverse
+proxy, limit clients in the proxy instead.
+
+What the limits protect against, and what not:
+- One host can't use up all connections or git processes by itself. Several
+  hosts (or one host with addresses in several networks) still can.
+- Within its share, a host can hold connections for a long time: request
+  bodies sent slowly and responses read slowly have no time limit of their
+  own, except for `/git/index` (`--git-timeout`).
+- Request rate, bandwidth and CPU use are not limited.
+
+For a server reachable from untrusted networks, use a firewall or a reverse
+proxy that does this.
 
 #### Publish limits
 Publishing needs the token, but a broken client retrying in a loop must not be

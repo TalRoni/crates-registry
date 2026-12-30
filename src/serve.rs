@@ -13,10 +13,8 @@ use anyhow::Result;
 
 use hyper::body::Incoming;
 use hyper_util::rt::TokioExecutor;
-use hyper_util::rt::TokioIo;
 use hyper_util::rt::TokioTimer;
 use hyper_util::server::conn::auto;
-use hyper_util::server::graceful::GracefulShutdown;
 use itertools::Itertools;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::CertificateDer;
@@ -24,6 +22,7 @@ use rustls_pki_types::PrivateKeyDer;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::rustls::ServerConfig;
@@ -35,10 +34,13 @@ use tracing::warn;
 use crate::auth::load_or_generate_token;
 use crate::auth::with_auth;
 use crate::auth::AuthError;
+use crate::connection::serve_connection;
+use crate::connection::ConnectionTimeouts;
 use crate::git_backend::git_index_route;
 use crate::git_backend::GitBackend;
 use crate::git_backend::GitBackendLimits;
 use crate::index::Index;
+use crate::ip_limit::IpLimiter;
 use crate::pack::UnpackOptions;
 use crate::public_url::PublicUrl;
 use crate::publish::crate_file_name;
@@ -283,7 +285,7 @@ pub async fn serve_with_git_limits_and_shutdown(
 
 /// Limits on client connections (#79), protecting the server from idle,
 /// dead or slowloris-style connections piling up until it runs out of
-/// file descriptors.
+/// file descriptors, and other clients from one that opens too many (#124).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectionLimits {
     /// Maximum number of concurrently open client connections (plain TCP
@@ -291,12 +293,23 @@ pub struct ConnectionLimits {
     /// accepted beyond it are closed right away, without blocking the
     /// accept loop or shutdown (`serve --max-connections`).
     pub max_connections: usize,
+    /// Maximum number of concurrently open connections from one client
+    /// address (IPv6: per /64), so that a single host can't take all of
+    /// `max_connections`. 0 means no such limit
+    /// (`serve --max-connections-per-ip`).
+    pub max_connections_per_ip: usize,
     /// How often an HTTP/2 connection's peer is sent a PING once nothing
     /// was received from it for that long.
     pub http2_keep_alive_interval: Duration,
     /// How long to wait for the PING acknowledgement before the HTTP/2
     /// connection is considered dead and closed.
     pub http2_keep_alive_timeout: Duration,
+    /// How long an HTTP/2 connection may stay open without a request in
+    /// progress before it is closed with GOAWAY, even if its peer answers
+    /// PINGs (`serve --http2-idle-timeout`). Should be at least 30 seconds
+    /// (hyper's HTTP/1 header read timeout): until a connection's first
+    /// request it isn't known to be HTTP/2, so this applies to HTTP/1 too.
+    pub http2_idle_timeout: Duration,
     /// Maximum number of concurrent streams (requests) per HTTP/2
     /// connection.
     pub http2_max_concurrent_streams: u32,
@@ -305,10 +318,15 @@ pub struct ConnectionLimits {
 impl ConnectionLimits {
     /// Default for [`ConnectionLimits::max_connections`].
     pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
+    /// Default for [`ConnectionLimits::max_connections_per_ip`]: half of
+    /// [`ConnectionLimits::DEFAULT_MAX_CONNECTIONS`].
+    pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 256;
     /// Default for [`ConnectionLimits::http2_keep_alive_interval`].
     pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
     /// Default for [`ConnectionLimits::http2_keep_alive_timeout`].
     pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+    /// Default for [`ConnectionLimits::http2_idle_timeout`].
+    pub const DEFAULT_HTTP2_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
     /// Default for [`ConnectionLimits::http2_max_concurrent_streams`].
     pub const DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 100;
 }
@@ -317,8 +335,10 @@ impl Default for ConnectionLimits {
     fn default() -> Self {
         Self {
             max_connections: Self::DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_ip: Self::DEFAULT_MAX_CONNECTIONS_PER_IP,
             http2_keep_alive_interval: Self::DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL,
             http2_keep_alive_timeout: Self::DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+            http2_idle_timeout: Self::DEFAULT_HTTP2_IDLE_TIMEOUT,
             http2_max_concurrent_streams: Self::DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
         }
     }
@@ -326,8 +346,8 @@ impl Default for ConnectionLimits {
 
 /// The most general form of [`serve`]: like
 /// [`serve_with_git_limits_and_shutdown`], plus explicit client connection
-/// limits (connection cap, HTTP/2 keep-alive and stream limits, see
-/// [`ConnectionLimits`] and #79) and options for uploaded pack files:
+/// limits (connection caps, HTTP/2 keep-alive, idle and stream limits, see
+/// [`ConnectionLimits`], #79 and #124) and options for uploaded pack files:
 /// [`UnpackOptions`], or just the limits on what they may expand to
 /// ([`UnpackLimits`](crate::UnpackLimits), #82). This is what the `serve` CLI
 /// command uses.
@@ -356,8 +376,9 @@ pub async fn serve_with_limits_and_shutdown(
     );
     anyhow::ensure!(
         !connection_limits.http2_keep_alive_interval.is_zero()
-            && !connection_limits.http2_keep_alive_timeout.is_zero(),
-        "the HTTP/2 keep-alive interval and timeout must not be zero"
+            && !connection_limits.http2_keep_alive_timeout.is_zero()
+            && !connection_limits.http2_idle_timeout.is_zero(),
+        "the HTTP/2 keep-alive interval and timeouts must not be zero"
     );
     anyhow::ensure!(
         connection_limits.http2_max_concurrent_streams > 0,
@@ -637,6 +658,11 @@ pub fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
 /// connection is dropped, so stalled handshakes don't pile up.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a client may take to finish an HTTP/2 connection that was sent
+/// a GOAWAY for being idle (or the idle timeout, if that is longer), not
+/// counting time in which it is still receiving a response.
+const HTTP2_MIN_CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Maximum size of a request's header list on HTTP/2 connections (hyper's
 /// default, set explicitly so it doesn't silently change with upgrades).
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
@@ -644,6 +670,32 @@ const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 /// Minimum time between two "connection limit reached" warnings, so a
 /// flood of refused connections doesn't also flood the log.
 const CONNECTION_LIMIT_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Logs refused connections: a warning at most once per
+/// [`CONNECTION_LIMIT_WARN_INTERVAL`], debug messages otherwise.
+#[derive(Default)]
+struct RefusalLog {
+    last_warning: Option<tokio::time::Instant>,
+}
+
+impl RefusalLog {
+    fn refused(&mut self, limit: &str, max: usize, remote: SocketAddr) {
+        let now = tokio::time::Instant::now();
+        let warn_now = match self.last_warning {
+            Some(last) => now.duration_since(last) >= CONNECTION_LIMIT_WARN_INTERVAL,
+            None => true,
+        };
+        if warn_now {
+            self.last_warning = Some(now);
+            warn!(
+                "{} of {} reached; refusing new connections (e.g. from {})",
+                limit, max, remote
+            );
+        } else {
+            tracing::debug!("{} reached; refused connection from {}", limit, remote);
+        }
+    }
+}
 
 /// The peer address of the connection a request arrived on.
 ///
@@ -708,11 +760,19 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
-    let graceful = GracefulShutdown::new();
+    // Becomes true on shutdown. Every connection task holds a receiver until
+    // its connection is closed.
+    let (draining, _) = watch::channel(false);
     // One permit per open connection (#79), held by the connection's task
     // until the connection is closed.
     let connections = Arc::new(Semaphore::new(limits.max_connections));
-    let mut last_limit_warning: Option<tokio::time::Instant> = None;
+    let connections_per_ip = IpLimiter::new(limits.max_connections_per_ip);
+    let mut refusals = RefusalLog::default();
+    let mut refusals_per_ip = RefusalLog::default();
+    let timeouts = ConnectionTimeouts {
+        http2_idle: limits.http2_idle_timeout,
+        http2_close: limits.http2_idle_timeout.max(HTTP2_MIN_CLOSE_TIMEOUT),
+    };
     tokio::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
@@ -751,29 +811,19 @@ where
         // Over the cap: close the new connection right away instead of
         // waiting for a slot, so neither the accept loop nor shutdown is
         // blocked and the refused connection holds no file descriptor.
-        let permit = match connections.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                drop(stream);
-                let now = tokio::time::Instant::now();
-                let warn_now = match last_limit_warning {
-                    Some(last) => now.duration_since(last) >= CONNECTION_LIMIT_WARN_INTERVAL,
-                    None => true,
-                };
-                if warn_now {
-                    last_limit_warning = Some(now);
-                    warn!(
-                        "connection limit of {} reached; refusing new connections (e.g. from {})",
-                        limits.max_connections, remote
-                    );
-                } else {
-                    tracing::debug!(
-                        "connection limit reached; refused connection from {}",
-                        remote
-                    );
-                }
-                continue;
-            }
+        let Some(ip_slot) = connections_per_ip.try_acquire(remote.ip()) else {
+            drop(stream);
+            refusals_per_ip.refused(
+                "connection limit per client address",
+                limits.max_connections_per_ip,
+                remote,
+            );
+            continue;
+        };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            drop(stream);
+            refusals.refused("connection limit", limits.max_connections, remote);
+            continue;
         };
         let service = service.clone();
         let tls = tls.clone();
@@ -781,16 +831,18 @@ where
         // connections still in their TLS handshake, and a connection that
         // completes its handshake after shutdown started is closed as soon
         // as it has no request in flight.
-        let watcher = graceful.watcher();
+        let shutdown = draining.subscribe();
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_slot = ip_slot;
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(RemoteAddr(remote));
                 service.clone().call(request)
             });
             let mut builder = auto::Builder::new(TokioExecutor::new());
             // Give hyper a timer so its default HTTP/1 header read timeout
-            // (30s) is actually enforced against slow clients.
+            // (30s) is actually enforced against slow clients, and against
+            // ones that never send anything.
             builder.http1().timer(TokioTimer::new());
             // HTTP/2 needs a timer too, otherwise its keep-alive can't run
             // (#79): a peer that doesn't acknowledge a PING within the
@@ -816,15 +868,9 @@ where
                             return;
                         }
                     };
-                    watcher
-                        .watch(builder.serve_connection(TokioIo::new(stream), service))
-                        .await
+                    serve_connection(&builder, stream, service, timeouts, shutdown).await
                 }
-                None => {
-                    watcher
-                        .watch(builder.serve_connection(TokioIo::new(stream), service))
-                        .await
-                }
+                None => serve_connection(&builder, stream, service, timeouts, shutdown).await,
             };
             if let Err(err) = result {
                 tracing::debug!("connection error with {}: {}", remote, err);
@@ -839,9 +885,10 @@ where
     info!(
         "stopped accepting connections; waiting up to {:?} for {} open connection(s) to finish",
         shutdown_timeout,
-        graceful.count()
+        draining.receiver_count()
     );
-    let connections_done = tokio::time::timeout_at(deadline, graceful.shutdown())
+    draining.send_replace(true);
+    let connections_done = tokio::time::timeout_at(deadline, draining.closed())
         .await
         .is_ok();
     // Publish/yank/pack-file merges finish their write + commit on

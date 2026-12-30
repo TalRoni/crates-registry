@@ -1564,6 +1564,7 @@ async fn git_index_clone_and_limits() {
     let token_file = path.join("token.txt");
     let limits = GitBackendLimits {
         max_concurrent: 2,
+        max_concurrent_per_ip: 2,
         max_body_bytes: 64 * 1024,
         timeout: std::time::Duration::from_secs(5),
     };
@@ -2115,4 +2116,172 @@ async fn responsive_h2_connection_survives_keep_alive() {
     }
     // Keep-alive was really exercised, several times.
     assert!(pings >= 3, "only {pings} keep-alive PING(s) in 3s");
+}
+
+// ---- Issue #124: limits per client address ----
+
+/// Connect to `addr` from the loopback address `from` (Linux accepts all of
+/// 127.0.0.0/8 without configuration).
+#[cfg(target_os = "linux")]
+async fn connect_from(from: [u8; 4], addr: SocketAddr) -> tokio::net::TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from((from, 0))).unwrap();
+    socket.connect(addr).await.unwrap()
+}
+
+/// While one address is at its connection cap, further connections from it
+/// are closed but another address is still served.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn connection_cap_per_ip_leaves_room_for_others() {
+    use std::time::Duration;
+
+    let (_handle, _root, addr) = serve_registry_with_limits(ConnectionLimits {
+        max_connections: 10,
+        max_connections_per_ip: 2,
+        ..ConnectionLimits::default()
+    })
+    .await;
+
+    // Not 127.0.0.1, which the readiness probe may still be connected from.
+    let greedy = [127, 0, 0, 2];
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mut stream = connect_from(greedy, addr).await;
+        assert!(http1_get_me(&mut stream).await.unwrap().contains("200"));
+        open.push(stream);
+    }
+    for _ in 0..3 {
+        let mut stream = connect_from(greedy, addr).await;
+        let status = tokio::time::timeout(Duration::from_secs(5), http1_get_me(&mut stream))
+            .await
+            .expect("over-cap connection was neither answered nor closed");
+        assert_eq!(status, None, "connection over the cap was served");
+    }
+
+    let mut other = connect_from([127, 0, 0, 3], addr).await;
+    assert!(http1_get_me(&mut other).await.unwrap().contains("200"));
+    // The first address' open connections still work, and closing one makes
+    // room for a new one.
+    assert!(http1_get_me(&mut open[0]).await.unwrap().contains("200"));
+    open.pop();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut stream = connect_from(greedy, addr).await;
+            if http1_get_me(&mut stream).await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("slot not released after a connection closed");
+}
+
+/// While one address is at its `/git/index` cap, it gets 503 but another
+/// address is still served.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn git_cap_per_ip_leaves_room_for_others() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let root = tempdir().unwrap();
+    let path = root.path().to_owned();
+    let listener = get_listener_in_available_port().await;
+    let addr = listener.local_addr().unwrap();
+    let token_file = path.join("token.txt");
+    let _handle = spawn(async move {
+        let limits = GitBackendLimits {
+            max_concurrent: 4,
+            max_concurrent_per_ip: 1,
+            ..GitBackendLimits::default()
+        };
+        serve_with_git_limits(&path, listener, addr, &token_file, None, limits)
+            .await
+            .unwrap()
+    });
+
+    // Announces a body and never sends it. `100 Continue` shows that the
+    // server is waiting for the body, i.e. that the request holds its slot.
+    let mut stalled = connect_from([127, 0, 0, 2], addr).await;
+    stalled
+        .write_all(
+            b"POST /git/index/git-upload-pack HTTP/1.1\r\nHost: x\r\n\
+              Content-Type: application/x-git-upload-pack-request\r\n\
+              Expect: 100-continue\r\nContent-Length: 100\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut interim = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(20), stalled.read_exact(&mut interim))
+        .await
+        .expect("no interim response")
+        .unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100");
+
+    let info_refs = |from| async move {
+        let mut stream = connect_from(from, addr).await;
+        stream
+            .write_all(
+                b"GET /git/index/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+                  Host: x\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    };
+    let refused = info_refs([127, 0, 0, 2]).await;
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    let served = info_refs([127, 0, 0, 3]).await;
+    assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+}
+
+/// An HTTP/2 client that answers PINGs but sends no requests is closed with
+/// GOAWAY after the idle timeout.
+#[tokio::test]
+async fn idle_h2_connection_is_closed_with_goaway() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt as _;
+
+    const PING: u8 = 0x6;
+    const GOAWAY: u8 = 0x7;
+    const ACK: u8 = 0x1;
+
+    let (_handle, _root, addr) = serve_registry_with_limits(ConnectionLimits {
+        http2_keep_alive_interval: Duration::from_millis(300),
+        http2_idle_timeout: Duration::from_secs(1),
+        ..ConnectionLimits::default()
+    })
+    .await;
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let start = Instant::now();
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    let mut goaway = false;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some((kind, flags, payload)) = read_h2_frame(&mut stream).await {
+            goaway |= kind == GOAWAY;
+            if kind == PING && flags & ACK == 0 {
+                let mut ack = vec![0, 0, 8, PING, ACK, 0, 0, 0, 0];
+                ack.extend_from_slice(&payload);
+                // The server may already have closed the connection.
+                let _ = stream.write_all(&ack).await;
+            }
+        }
+    })
+    .await
+    .expect("idle HTTP/2 connection was not closed");
+    assert!(goaway, "connection closed without GOAWAY");
+    assert!(
+        start.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        start.elapsed()
+    );
 }

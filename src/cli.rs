@@ -124,6 +124,10 @@ pub struct PackArgs {
     pub(crate) no_toolchains: bool,
 }
 
+/// Upper bound for `--http2-idle-timeout` (a year), so that adding it to the
+/// current time can't overflow.
+const MAX_IDLE_TIMEOUT_SECS: u64 = 365 * 24 * 60 * 60;
+
 #[derive(Args)]
 pub struct ServeArgs {
     /// The root directory of the registry. if the path does not exists Crates-Registry will create it's
@@ -166,6 +170,13 @@ pub struct ServeArgs {
     /// `503 Service Unavailable` with `Retry-After`.
     #[arg(long, default_value_t = GitBackendLimits::DEFAULT_MAX_CONCURRENT, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub git_max_concurrent: usize,
+    /// Maximum number of concurrent `git http-backend` processes for one
+    /// client address (IPv6: per /64). Requests beyond it get
+    /// `503 Service Unavailable` with `Retry-After`. 0 disables this limit,
+    /// e.g. behind a reverse proxy, where all clients share one address.
+    /// [default: half of `--git-max-concurrent`, rounded up]
+    #[arg(long, value_name = "N")]
+    pub git_max_concurrent_per_ip: Option<usize>,
     /// Maximum request body size, in bytes, for the git index
     /// (`/git/index`). Larger requests get `413 Payload Too Large`.
     #[arg(long, default_value_t = GitBackendLimits::DEFAULT_MAX_BODY_BYTES)]
@@ -187,6 +198,17 @@ pub struct ServeArgs {
     /// they are accepted again once open connections close.
     #[arg(long, env = "REGISTRY_MAX_CONNECTIONS", default_value_t = ConnectionLimits::DEFAULT_MAX_CONNECTIONS, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub max_connections: usize,
+    /// Maximum number of concurrently open connections from one client
+    /// address (IPv6: per /64). Connections beyond it are closed right away.
+    /// 0 disables this limit, e.g. behind a reverse proxy, where all clients
+    /// share one address.
+    /// [default: half of `--max-connections`, rounded up]
+    #[arg(long, value_name = "N", env = "REGISTRY_MAX_CONNECTIONS_PER_IP")]
+    pub max_connections_per_ip: Option<usize>,
+    /// How many seconds an HTTP/2 connection may stay open without a request
+    /// in progress before the server closes it (with GOAWAY). At least 30.
+    #[arg(long, value_name = "SECS", env = "REGISTRY_HTTP2_IDLE_TIMEOUT", default_value_t = ConnectionLimits::DEFAULT_HTTP2_IDLE_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(30..=MAX_IDLE_TIMEOUT_SECS))]
+    pub http2_idle_timeout: u64,
     #[command(flatten)]
     pub unpack_limits: UnpackLimitArgs,
 }
@@ -213,15 +235,22 @@ impl ServeArgs {
     pub fn git_limits(&self) -> GitBackendLimits {
         GitBackendLimits {
             max_concurrent: self.git_max_concurrent,
+            max_concurrent_per_ip: self
+                .git_max_concurrent_per_ip
+                .unwrap_or(self.git_max_concurrent.div_ceil(2)),
             max_body_bytes: self.git_max_body_size,
             timeout: Duration::from_secs(self.git_timeout),
         }
     }
 
-    /// The client connection limits (#79).
+    /// The client connection limits (#79, #124).
     pub fn connection_limits(&self) -> ConnectionLimits {
         ConnectionLimits {
             max_connections: self.max_connections,
+            max_connections_per_ip: self
+                .max_connections_per_ip
+                .unwrap_or(self.max_connections.div_ceil(2)),
+            http2_idle_timeout: Duration::from_secs(self.http2_idle_timeout),
             ..ConnectionLimits::default()
         }
     }
@@ -254,10 +283,13 @@ mod tests {
             tls_key,
             public_url: None,
             git_max_concurrent: GitBackendLimits::DEFAULT_MAX_CONCURRENT,
+            git_max_concurrent_per_ip: None,
             git_max_body_size: GitBackendLimits::DEFAULT_MAX_BODY_BYTES,
             git_timeout: GitBackendLimits::DEFAULT_TIMEOUT.as_secs(),
             shutdown_timeout: 30,
             max_connections: ConnectionLimits::DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_ip: None,
+            http2_idle_timeout: ConnectionLimits::DEFAULT_HTTP2_IDLE_TIMEOUT.as_secs(),
             unpack_limits: UnpackLimitArgs {
                 max_unpacked_size: UnpackLimits::DEFAULT_MAX_TOTAL_BYTES,
                 max_unpacked_entry_size: UnpackLimits::DEFAULT_MAX_ENTRY_BYTES,
@@ -437,10 +469,15 @@ mod tests {
             .unwrap(),
             GitBackendLimits {
                 max_concurrent: 4,
+                max_concurrent_per_ip: 2,
                 max_body_bytes: 65536,
                 timeout: Duration::from_secs(30),
             }
         );
+        let per_ip = |extra: &[&str]| serve(extra).unwrap().max_concurrent_per_ip;
+        assert_eq!(per_ip(&["--git-max-concurrent", "1"]), 1);
+        assert_eq!(per_ip(&["--git-max-concurrent-per-ip", "3"]), 3);
+        assert_eq!(per_ip(&["--git-max-concurrent-per-ip", "0"]), 0);
         assert!(serve(&["--git-max-concurrent", "0"]).is_err());
         assert!(serve(&["--git-timeout", "0"]).is_err());
     }
@@ -508,17 +545,44 @@ mod tests {
             })
         };
 
-        // Only meaningful if the env var isn't set in the test environment.
-        if std::env::var_os("REGISTRY_MAX_CONNECTIONS").is_none() {
+        // Only meaningful if the env vars aren't set in the test environment.
+        if [
+            "REGISTRY_MAX_CONNECTIONS",
+            "REGISTRY_MAX_CONNECTIONS_PER_IP",
+            "REGISTRY_HTTP2_IDLE_TIMEOUT",
+        ]
+        .iter()
+        .all(|var| std::env::var_os(var).is_none())
+        {
             assert_eq!(serve(&[]).unwrap(), ConnectionLimits::default());
+            // The cap per address follows the total.
+            assert_eq!(
+                serve(&["--max-connections", "9"]).unwrap(),
+                ConnectionLimits {
+                    max_connections: 9,
+                    max_connections_per_ip: 5,
+                    ..ConnectionLimits::default()
+                }
+            );
         }
         assert_eq!(
-            serve(&["--max-connections", "8"]).unwrap(),
+            serve(&[
+                "--max-connections",
+                "8",
+                "--max-connections-per-ip",
+                "0",
+                "--http2-idle-timeout",
+                "30",
+            ])
+            .unwrap(),
             ConnectionLimits {
                 max_connections: 8,
+                max_connections_per_ip: 0,
+                http2_idle_timeout: Duration::from_secs(30),
                 ..ConnectionLimits::default()
             }
         );
+        assert!(serve(&["--http2-idle-timeout", "29"]).is_err());
         assert!(serve(&["--max-connections", "0"]).is_err());
     }
 }
