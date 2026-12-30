@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use bytes::Bytes;
 use glob::glob;
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
+use std::pin::pin;
 use toml::Table;
 use tracing::error;
 use warp::path::Tail;
@@ -17,16 +16,29 @@ use warp::Filter;
 use crate::auth::with_auth;
 use crate::index::Index;
 use crate::pack::{unpack_with_index, UnpackOptions};
+use crate::pack_upload::{discard, receive, UploadError};
 use crate::serve::ServerError;
 
 static FRONTEND: Dir<'_> = include_dir!("$OUT_DIR/frontend_dist_folder/");
 
 /// Upper bound on the size of an uploaded pack tar accepted by
-/// `PUT /api/load-pack-file`. Without this, `warp::body::bytes()` would
-/// buffer an unbounded request body into memory, letting any caller with
-/// a valid bearer token exhaust server memory (DoS). Chosen generously
-/// since pack files bundle whole Rust toolchain installations.
+/// `PUT /api/load-pack-file`. It bounds the disk space a single upload
+/// takes. Chosen generously since pack files bundle whole Rust toolchain
+/// installations.
 const MAX_PACK_FILE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+
+/// More than [`MAX_PACK_FILE_BYTES`] were received, whatever the
+/// `Content-Length` said.
+#[derive(Debug)]
+pub(crate) struct UploadTooLarge;
+
+impl warp::reject::Reject for UploadTooLarge {}
+
+/// The body of an upload ended early, usually as the client disconnected.
+#[derive(Debug)]
+struct UploadReadError(#[allow(dead_code)] warp::Error);
+
+impl warp::reject::Reject for UploadReadError {}
 
 fn available_platforms(root: &Path) -> Result<Vec<String>> {
     std::fs::read_dir(root.join("rustup").join("dist"))?
@@ -141,7 +153,8 @@ fn frontend_api(
     // `/api/load-pack-file` unpacks an uploaded tar archive directly into
     // the registry root, so it's gated behind the same shared bearer
     // token as `/api/v1/crates/new`, and the body is capped at
-    // `MAX_PACK_FILE_BYTES` to bound memory use (see issue #29). The
+    // `MAX_PACK_FILE_BYTES` (see issue #29), by its `Content-Length` and
+    // again while it is streamed to a temp file in the root (#123). The
     // actual unpack runs via `tokio::task::spawn_blocking` (src/pack.rs)
     // so it doesn't block the async executor. Crates carried by the pack
     // (#63) are merged into the server's index under its publish lock.
@@ -152,29 +165,46 @@ fn frontend_api(
         .and(warp::put())
         .and(with_auth(token))
         .and(warp::body::content_length_limit(MAX_PACK_FILE_BYTES))
-        .and(warp::body::bytes())
+        .and(warp::body::stream())
         .and(warp::header::optional::<String>("Content-Type"))
-        .and_then(move |data: Bytes, content_type: Option<String>| {
-            // FIXME() - Stream the body to file without load the whole file in the memory.
+        .and_then(move |body, content_type: Option<String>| {
             let path_for_loading = path_for_loading.clone();
             let index = index.clone();
             async move {
+                let mut body = pin!(body);
                 if !matches!(content_type, Some(file_type) if file_type == "application/x-tar") {
                     error!("Invalid content type. support only tar files (application/x-tar)");
+                    discard(&mut body, MAX_PACK_FILE_BYTES).await;
                     return Err(warp::reject::custom(ServerError(anyhow!(
                         "Invalid content type. support only tar files (application/x-tar)"
                     ))));
                 }
 
-                let tmp = NamedTempFile::new()
-                    .map_err(|e| warp::reject::custom(ServerError(anyhow!(e))))?;
-                tokio::fs::write(tmp.path(), data).await.map_err(|e| {
-                    error!("error writing file: {}", e);
-                    warp::reject::reject()
-                })?;
-                unpack_with_index(tmp.path(), &path_for_loading, Some(index), unpack_options)
+                let upload = receive(&mut body, &path_for_loading, MAX_PACK_FILE_BYTES)
                     .await
-                    .map_err(|e| warp::reject::custom(ServerError(anyhow!(e))))?;
+                    .map_err(|err| match err {
+                        UploadError::Create(err) => warp::reject::custom(ServerError(anyhow!(err))),
+                        UploadError::Write(err) => {
+                            error!("error writing file: {}", err);
+                            warp::reject::reject()
+                        }
+                        UploadError::Read(err) => warp::reject::custom(UploadReadError(err)),
+                        UploadError::TooLarge(_) => warp::reject::custom(UploadTooLarge),
+                    })?;
+                // The unpack goes on if the client disconnects, so its task
+                // owns the file and removes it when done.
+                crate::critical::spawn(async move {
+                    unpack_with_index(
+                        upload.path(),
+                        &path_for_loading,
+                        Some(index),
+                        unpack_options,
+                    )
+                    .await
+                })
+                .await
+                .map_err(|e| warp::reject::custom(ServerError(anyhow!(e))))?
+                .map_err(|e| warp::reject::custom(ServerError(e)))?;
                 Ok(warp::reply())
             }
         });

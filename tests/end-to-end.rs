@@ -1552,6 +1552,144 @@ async fn oversized_uploads_are_rejected_before_reading_body() {
     assert!(status.starts_with("HTTP/1.1 413"), "{status}");
 }
 
+/// The temp files of pack uploads in the registry root.
+fn pack_uploads(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with(".pack-upload-")
+        })
+        .collect()
+}
+
+/// Poll `condition` until it holds; panic with `what` after 20 seconds.
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !condition() {
+        assert!(start.elapsed().as_secs() < 20, "timed out: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// A pack upload is written to the registry's file system while it is being
+/// received, and removed if the client disconnects (#123).
+#[tokio::test]
+async fn pack_upload_is_streamed_and_removed_on_disconnect() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+    let root = reg_root.path();
+    let auth = format!("Authorization: Bearer {token}");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "PUT /api/load-pack-file HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n\
+         Content-Type: application/x-tar\r\nContent-Length: 3000\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    for received in [1000, 2000] {
+        stream.write_all(&[7; 1000]).await.unwrap();
+        wait_until("the data sent so far must be on disk", || {
+            pack_uploads(root)
+                .iter()
+                .any(|path| std::fs::metadata(path).is_ok_and(|m| m.len() == received))
+        })
+        .await;
+    }
+
+    drop(stream);
+    wait_until("the upload must be removed", || {
+        pack_uploads(root).is_empty()
+    })
+    .await;
+}
+
+/// The temp file of a pack upload is gone once the response is there, for an
+/// accepted pack and for a rejected one (#123).
+#[tokio::test]
+async fn pack_upload_is_removed_after_unpacking() {
+    use sha2::{Digest, Sha256};
+
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+    let client = reqwest::Client::new();
+    let data: &[u8] = b"cargo";
+    let sha = format!("{:x}  a.tar.xz\n", Sha256::digest(data));
+    let pack = pack_tar(&[
+        ("dist/a.tar.xz", data),
+        ("dist/a.tar.xz.sha256", sha.as_bytes()),
+    ]);
+    for (body, content_type, status) in [
+        (vec![7; 5000], "application/x-tar", StatusCode::BAD_REQUEST),
+        (pack.clone(), "text/plain", StatusCode::BAD_REQUEST),
+        (pack, "application/x-tar", StatusCode::OK),
+    ] {
+        let response = client
+            .put(format!("http://{addr}/api/load-pack-file"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", content_type)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert!(pack_uploads(reg_root.path()).is_empty());
+    }
+    assert_eq!(
+        std::fs::read(reg_root.path().join("dist/a.tar.xz")).unwrap(),
+        data
+    );
+}
+
+/// Pack uploads without a valid token or without a `Content-Length` (chunked,
+/// here announcing a 2 GiB chunk) are refused before anything is stored: the
+/// response arrives although the body is never sent (#123).
+#[tokio::test]
+async fn refused_pack_uploads_are_not_stored() {
+    let (_handle, reg_root, addr, token) = serve_registry().await;
+    let chunked = "Transfer-Encoding: chunked\r\n\r\n80000000\r\nxxxx";
+    for (token, rest, expected) in [
+        ("wrong", "Content-Length: 1000\r\n\r\nxxxx", "403"),
+        ("wrong", chunked, "403"),
+        (token.as_str(), chunked, "405"),
+    ] {
+        let auth = format!("Authorization: Bearer {token}");
+        let request = format!(
+            "PUT /api/load-pack-file HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n\
+             Content-Type: application/x-tar\r\n{rest}"
+        );
+        let response = raw_request_status(addr, &request);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(20), response)
+            .await
+            .expect("the server waits for the body");
+        assert!(
+            status.starts_with(&format!("HTTP/1.1 {expected}")),
+            "{status}"
+        );
+        assert!(pack_uploads(reg_root.path()).is_empty());
+    }
+}
+
+/// An upload that a killed server left behind is removed on startup (#123).
+#[tokio::test]
+async fn stale_pack_upload_is_removed_on_startup() {
+    let root = tempdir().unwrap();
+    let path = root.path().to_owned();
+    std::fs::write(path.join(".pack-upload-stale"), "x").unwrap();
+    let listener = get_listener_in_available_port().await;
+    let addr = listener.local_addr().unwrap();
+    let token_file = path.join("token.txt");
+    let _handle = spawn(async move {
+        serve(&path, listener, addr, &token_file, None)
+            .await
+            .unwrap()
+    });
+    wait_until("the stale upload must be removed", || {
+        pack_uploads(root.path()).is_empty()
+    })
+    .await;
+}
+
 /// The git index is served through `git http-backend` with limits (#67):
 /// a normal `git clone` works, an oversize body is rejected with 413 and a
 /// client stalling mid-body is cut off with 408 at the timeout.
