@@ -1,10 +1,12 @@
 mod auth;
 mod cli;
+mod connection;
 mod critical;
 mod download;
 mod file_lock;
 mod git_backend;
 mod index;
+mod ip_limit;
 mod pack;
 mod pack_crates;
 mod pack_manifest;
