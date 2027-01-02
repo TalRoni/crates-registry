@@ -42,6 +42,7 @@ use crate::git_backend::GitBackendLimits;
 use crate::index::Index;
 use crate::ip_limit::IpLimiter;
 use crate::pack::UnpackOptions;
+use crate::pack_upload::remove_stale_uploads;
 use crate::public_url::PublicUrl;
 use crate::publish::crate_file_name;
 use crate::publish::crate_path;
@@ -53,6 +54,7 @@ use crate::publish::Busy;
 use crate::publish::PublishQueue;
 use crate::search::search_route;
 use crate::serve_frontend;
+use crate::serve_frontend::UploadTooLarge;
 use crate::sparse_index::sparse_index;
 use crate::yank::set_yanked;
 use crate::yank::NotFound;
@@ -391,6 +393,8 @@ pub async fn serve_with_limits_and_shutdown(
             token_file.display()
         )
     })?);
+
+    remove_stale_uploads(root);
 
     let crates_folder = Arc::new(root.join("crates"));
     let index_folder = root.join("index");
@@ -1111,7 +1115,9 @@ async fn handle_rejection(err: Rejection) -> Result<impl Reply, Infallible> {
                 }],
             },
         )
-    } else if err.find::<warp::reject::PayloadTooLarge>().is_some() {
+    } else if err.find::<warp::reject::PayloadTooLarge>().is_some()
+        || err.find::<UploadTooLarge>().is_some()
+    {
         (
             StatusCode::PAYLOAD_TOO_LARGE,
             RegistryErrors {

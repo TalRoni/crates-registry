@@ -10,6 +10,7 @@ mod ip_limit;
 mod pack;
 mod pack_crates;
 mod pack_manifest;
+mod pack_upload;
 mod public_url;
 mod publish;
 mod rustup;

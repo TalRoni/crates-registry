@@ -106,7 +106,7 @@ pub(crate) async fn lock(path: &Path, what: &str) -> Result<FileLock> {
 
 /// Try to take an exclusive lock on `file` without blocking. `Ok(false)`
 /// means another open file description holds it.
-fn try_lock(file: &File) -> io::Result<bool> {
+pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
     loop {
         // SAFETY: `flock` only takes a file descriptor, which `file` keeps
         // open for the duration of the call.
