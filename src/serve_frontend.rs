@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use glob::glob;
-use include_dir::{include_dir, Dir};
+use include_dir::{include_dir, Dir, File};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap};
+use std::io::ErrorKind;
+use std::path::Path;
 use std::pin::pin;
-use toml::Table;
-use tracing::error;
+use tracing::{error, warn};
+use warp::http::{header, HeaderValue};
 use warp::path::Tail;
 use warp::reply::Response;
 use warp::Filter;
@@ -17,6 +17,7 @@ use crate::auth::with_auth;
 use crate::index::Index;
 use crate::pack::{unpack_with_index, UnpackOptions};
 use crate::pack_upload::{discard, receive, UploadError};
+use crate::rustup::{get_channel_history, ChannelHistoryFile};
 use crate::serve::ServerError;
 
 static FRONTEND: Dir<'_> = include_dir!("$OUT_DIR/frontend_dist_folder/");
@@ -41,7 +42,13 @@ struct UploadReadError(#[allow(dead_code)] warp::Error);
 impl warp::reject::Reject for UploadReadError {}
 
 fn available_platforms(root: &Path) -> Result<Vec<String>> {
-    std::fs::read_dir(root.join("rustup").join("dist"))?
+    let entries = match std::fs::read_dir(root.join("rustup").join("dist")) {
+        Ok(entries) => entries,
+        // Nothing has been unpacked yet.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    entries
         .map(|entry| {
             let platform_folder = entry?;
             Ok(platform_folder.file_name().to_str().unwrap().to_owned())
@@ -56,65 +63,52 @@ struct Versions {
     versions: HashMap<String, Vec<String>>,
 }
 
-fn load_config(path: &Path) -> Result<Table> {
-    let content = std::fs::read_to_string(path)?;
-    Ok(content.parse::<Table>()?)
+/// The platform in the path of a `cargo` archive, or `None` for other files.
+///
+/// The version in the file name often differs from the channel name: `stable`
+/// and `1.72` contain e.g. `cargo-1.72.1-<platform>.tar.xz`, and Rust 1.39.0
+/// came with `cargo-0.40.0-<platform>.tar.xz`.
+fn cargo_archive_platform(path: &str) -> Option<&str> {
+    let file_name = path.rsplit('/').next()?;
+    let (version, platform) = file_name
+        .strip_prefix("cargo-")?
+        .strip_suffix(".tar.xz")?
+        .split_once('-')?;
+    let is_version = matches!(version, "nightly" | "beta" | "stable")
+        || version.starts_with(|c: char| c.is_ascii_digit());
+    is_version.then_some(platform)
 }
 
-/// Extract available platforms by mirror history file.
-fn extract_available_platforms_for_channel(
-    config: &Table,
-    version_name: &str,
-) -> Option<Vec<String>> {
-    Some(
-        config
-            .get("versions")?
-            .as_table()?
-            .values()
-            .flat_map(|v| v.as_array().cloned().unwrap_or_default())
-            .filter_map(|p| {
-                let p = p.as_str()?;
-                let prefix = format!("cargo-{}-", version_name);
-                let start_index = p.find(&prefix)? + prefix.len();
-                Some(p[start_index..].strip_suffix("tar.xz")?.to_owned())
-            })
-            .collect::<Vec<String>>(),
-    )
+/// The platforms a channel's history file has `cargo` for, over all its dates.
+fn platforms_in_history(history: &ChannelHistoryFile) -> Vec<String> {
+    let platforms: BTreeSet<&str> = history
+        .versions
+        .values()
+        .flatten()
+        .filter_map(|path| cargo_archive_platform(path))
+        .collect();
+    platforms.into_iter().map(str::to_owned).collect()
 }
 
+/// The channels with a `mirror-<channel>-history.toml` in `root`. A history
+/// file that can't be read is skipped, so it doesn't hide the others.
 fn available_versions(root: &Path) -> Result<Versions> {
-    let versions = glob(root.join("*.toml").to_str().unwrap())?
-        .map(|conf_path| -> Result<_> {
-            let conf_path: PathBuf = conf_path?;
-            let conf_file = load_config(&conf_path)?;
-            let file_name = conf_path.file_name().unwrap().to_str().unwrap();
-            let is_nightly = file_name.contains("nightly");
-            let version_name = if is_nightly {
-                "nightly"
-            } else {
-                file_name
-                    .strip_prefix("mirror-")
-                    .ok_or(anyhow!("strip_prefix NoneError"))?
-                    .strip_suffix("-history.toml")
-                    .ok_or(anyhow!("strip_suffix NoneError"))?
-            };
-            let platforms: Vec<String> =
-                extract_available_platforms_for_channel(&conf_file, version_name)
-                    .ok_or(anyhow!("None Error channel config"))?;
-            let version_name = if is_nightly {
-                let date = file_name
-                    .strip_prefix("mirror-nightly-")
-                    .ok_or(anyhow!("strip_prefix NoneError"))?
-                    .strip_suffix("-history.toml")
-                    .ok_or(anyhow!("strip_suffix NoneError"))?;
-                format!("{}-{}", version_name, date)
-            } else {
-                version_name.to_owned()
-            };
-
-            Ok((version_name, platforms))
-        })
-        .collect::<Result<HashMap<String, Vec<String>>>>()?;
+    let mut versions = HashMap::new();
+    for entry in std::fs::read_dir(root)? {
+        let file_name = entry?.file_name();
+        let Some(channel) = file_name
+            .to_str()
+            .and_then(|name| name.strip_prefix("mirror-")?.strip_suffix("-history.toml"))
+        else {
+            continue;
+        };
+        match get_channel_history(root, channel) {
+            Ok(history) => {
+                versions.insert(channel.to_owned(), platforms_in_history(&history));
+            }
+            Err(err) => warn!("skipping {}: {err}", file_name.to_string_lossy()),
+        }
+    }
     Ok(Versions { versions })
 }
 
@@ -214,6 +208,18 @@ fn frontend_api(
         .or(load_pack_file)
 }
 
+/// A response with `file` and the `Content-Type` for its extension.
+fn static_file_response(file: &'static File<'static>) -> Response {
+    let mime = mime_guess::from_path(file.path()).first_or_octet_stream();
+    let mut response = Response::new(file.contents().into());
+    if let Ok(content_type) = HeaderValue::from_str(mime.as_ref()) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type);
+    }
+    response
+}
+
 pub fn serve_frontend(
     root: &Path,
     token: Arc<String>,
@@ -233,9 +239,182 @@ pub fn serve_frontend(
             FRONTEND
                 .get_file(path.as_str())
                 .ok_or_else(warp::reject::not_found)
-                .map(|f| Response::new(f.contents().into()))
+                .map(static_file_response)
         });
 
     let api = frontend_api(root, token, index, unpack_options.into());
     home_page.or(api).or(static_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::UnpackLimits;
+    use std::fs;
+    use std::net::SocketAddr;
+    use warp::http::StatusCode;
+
+    const LINUX: &str = "x86_64-unknown-linux-gnu";
+    const WINDOWS: &str = "x86_64-pc-windows-msvc";
+
+    /// Write `mirror-<channel>-history.toml` with a list of files per date.
+    fn write_history(root: &Path, channel: &str, dates: &[(&str, &[String])]) {
+        let mut content = String::from("[versions]\n");
+        for (date, files) in dates {
+            content.push_str(&format!("{date} = {files:?}\n"));
+        }
+        fs::write(root.join(format!("mirror-{channel}-history.toml")), content).unwrap();
+    }
+
+    fn cargo(date: &str, version: &str, platform: &str) -> String {
+        format!("dist/{date}/cargo-{version}-{platform}.tar.xz")
+    }
+
+    /// Send `GET <path>` to the frontend routes of a registry in `root`.
+    async fn get(root: &Path, path: &str) -> warp::http::Response<bytes::Bytes> {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let index = Index::new(root.join("index"), &addr.into()).await.unwrap();
+        let routes = serve_frontend(
+            root,
+            Arc::new("token".to_owned()),
+            Arc::new(index),
+            UnpackLimits::default(),
+        );
+        warp::test::request().path(path).reply(&routes).await
+    }
+
+    async fn get_json(root: &Path, path: &str) -> serde_json::Value {
+        let response = get(root, path).await;
+        assert_eq!(response.status(), StatusCode::OK, "{response:?}");
+        serde_json::from_slice(response.body()).unwrap()
+    }
+
+    #[test]
+    fn platform_is_read_from_cargo_archive_names() {
+        for (path, platform) in [
+            (cargo("2026-12-24", "1.101.0", LINUX), Some(LINUX)),
+            (cargo("2027-01-02", "nightly", WINDOWS), Some(WINDOWS)),
+            (cargo("2026-12-27", "beta", LINUX), Some(LINUX)),
+            (format!("cargo-1.72.1-{LINUX}.tar.xz"), Some(LINUX)),
+            (format!("dist/d/clippy-1.72.1-{LINUX}.tar.xz"), None),
+            (format!("dist/d/cargo-fmt-{LINUX}.tar.xz"), None),
+            (format!("dist/d/cargo-1.72.1-{LINUX}.tar.gz"), None),
+            ("dist/d/cargo-1.72.1.tar.xz".to_owned(), None),
+            (format!("dist/cargo-1.72.1-{LINUX}.tar.xz/x"), None),
+        ] {
+            assert_eq!(cargo_archive_platform(&path), platform, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn versions_lists_every_channel_with_its_platforms() {
+        let root = tempfile::tempdir().unwrap();
+        // The channel name, and the version its cargo files are named after.
+        for (channel, version) in [
+            ("stable", "1.101.0"),
+            ("beta", "beta"),
+            ("nightly", "nightly"),
+            ("nightly-2023-03-04", "nightly"),
+            ("1.72", "1.72.1"),
+            ("1.72.1", "1.72.1"),
+            ("1.39.0", "0.40.0"),
+        ] {
+            let files = [
+                cargo("2023-03-04", version, LINUX),
+                format!("dist/2023-03-04/rustc-{version}-aarch64-apple-darwin.tar.xz"),
+                cargo("2023-03-04", version, WINDOWS),
+            ];
+            write_history(root.path(), channel, &[("2023-03-04", &files)]);
+        }
+
+        let platforms = [WINDOWS, LINUX];
+        assert_eq!(
+            get_json(root.path(), "/api/versions").await,
+            serde_json::json!({ "versions": {
+                "stable": platforms,
+                "beta": platforms,
+                "nightly": platforms,
+                "nightly-2023-03-04": platforms,
+                "1.72": platforms,
+                "1.72.1": platforms,
+                "1.39.0": platforms,
+            }})
+        );
+    }
+
+    #[test]
+    fn platforms_of_several_dates_are_merged() {
+        let root = tempfile::tempdir().unwrap();
+        write_history(
+            root.path(),
+            "stable",
+            &[
+                ("2026-11-12", &[cargo("2026-11-12", "1.100.0", LINUX)]),
+                (
+                    "2026-12-24",
+                    &[
+                        cargo("2026-12-24", "1.101.0", LINUX),
+                        cargo("2026-12-24", "1.101.0", WINDOWS),
+                    ],
+                ),
+            ],
+        );
+        let versions = available_versions(root.path()).unwrap().versions;
+        assert_eq!(versions["stable"], [WINDOWS, LINUX]);
+    }
+
+    #[tokio::test]
+    async fn versions_skips_bad_and_unrelated_files() {
+        let root = tempfile::tempdir().unwrap();
+        let files = [cargo("2023-09-19", "1.72.1", LINUX)];
+        write_history(root.path(), "1.72.1", &[("2023-09-19", &files)]);
+        for (name, content) in [
+            ("mirror-1.70.0-history.toml", "not toml ["),
+            ("mirror-1.71.0-history.toml", "other = 1"),
+            ("config.toml", "[versions]"),
+            ("mirror-1.73.0-history.toml.part", "[versions]"),
+        ] {
+            fs::write(root.path().join(name), content).unwrap();
+        }
+        fs::create_dir(root.path().join("mirror-1.74.0-history.toml")).unwrap();
+
+        assert_eq!(
+            get_json(root.path(), "/api/versions").await,
+            serde_json::json!({ "versions": { "1.72.1": [LINUX] } })
+        );
+    }
+
+    #[tokio::test]
+    async fn available_platforms_lists_rustup_dist() {
+        let root = tempfile::tempdir().unwrap();
+        let path = "/api/available-platforms";
+        assert_eq!(get_json(root.path(), path).await, serde_json::json!([]));
+
+        fs::create_dir_all(root.path().join("rustup/dist").join(LINUX)).unwrap();
+        assert_eq!(
+            get_json(root.path(), path).await,
+            serde_json::json!([LINUX])
+        );
+    }
+
+    #[tokio::test]
+    async fn static_files_have_a_content_type() {
+        static FILES: [(File<'static>, &str); 5] = [
+            (File::new("static/js/main.1a2b.js", b""), "text/javascript"),
+            (File::new("static/css/main.1a2b.css", b""), "text/css"),
+            (File::new("static/media/logo.svg", b""), "image/svg+xml"),
+            (File::new("manifest.json", b""), "application/json"),
+            (File::new("LICENSE", b""), "application/octet-stream"),
+        ];
+        for (file, content_type) in &FILES {
+            let response = static_file_response(file);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+        }
+
+        // The only file that is also in CI's placeholder frontend build.
+        let root = tempfile::tempdir().unwrap();
+        let response = get(root.path(), "/index.html").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");
+    }
 }
