@@ -268,7 +268,6 @@ dependencies = [
  "flate2",
  "futures",
  "git2",
- "glob",
  "http-body-util",
  "httpdate",
  "hyper",
@@ -278,6 +277,7 @@ dependencies = [
  "itertools",
  "libc",
  "log",
+ "mime_guess",
  "rand",
  "rcgen",
  "reqwest",
@@ -610,12 +610,6 @@ dependencies = [
  "libc",
  "libgit2-sys",
 ]
-
-[[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "h2"
