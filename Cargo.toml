@@ -1,6 +1,6 @@
 [package]
 name = "crates-registry"
-version = "0.1.5"
+version = "0.1.6"
 authors = ["Tal Y Roni <tal.inon.16@gmail.com>"]
 edition = "2021"
 # The real minimum for the locked dependencies; the `msrv` CI job builds with
