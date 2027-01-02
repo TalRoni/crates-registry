@@ -13,6 +13,7 @@ mod pack_manifest;
 mod pack_upload;
 mod public_url;
 mod publish;
+mod publish_body;
 mod rustup;
 mod search;
 mod serve;

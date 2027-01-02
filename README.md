@@ -334,6 +334,11 @@ able to exhaust the server's memory either:
   header and a cargo-format error; nothing is written, so they can simply be
   retried. Validated publishes count towards the 16 until they are stored, so a
   long `unpack` into the same registry, which they wait for, can cause this too.
+- The server holds at most 20 publish request bodies in memory, including those
+  it is still receiving. Further ones are not read (beyond small network
+  buffers); if none of the 20 is done within 10 seconds, they get the same `503`.
+- A publish request must be received within 5 minutes, or it fails with
+  `408 Request Timeout`.
 - A publish request may be at most 20 MiB, and the crate's (normalized)
   `Cargo.toml` at most 512 KiB.
 
