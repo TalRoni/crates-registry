@@ -3,7 +3,9 @@
 //! from exhausting the host (#67):
 //!
 //! - at most [`GitBackendLimits::max_concurrent`] `git http-backend`
-//!   processes at a time; excess requests get `503` with `Retry-After`,
+//!   processes at a time, of which at most
+//!   [`GitBackendLimits::max_concurrent_per_ip`] for one client address
+//!   (#124); excess requests get `503` with `Retry-After`,
 //! - a request body cap ([`GitBackendLimits::max_body_bytes`]); oversize
 //!   requests get `413` and the child is killed,
 //! - an overall per-request deadline ([`GitBackendLimits::timeout`])
@@ -59,6 +61,8 @@ use warp::Filter;
 use warp::Rejection;
 use warp::Reply as _;
 
+use crate::ip_limit::IpLimiter;
+use crate::ip_limit::IpSlot;
 use crate::serve::ServerError;
 
 /// Value of the `Retry-After` header (seconds) sent with `503` when all
@@ -87,6 +91,10 @@ pub struct GitBackendLimits {
     /// Maximum number of concurrent `git http-backend` processes. Must be
     /// at least 1.
     pub max_concurrent: usize,
+    /// Maximum number of concurrent `git http-backend` processes for one
+    /// client address (IPv6: per /64), so that a single host can't take all
+    /// of `max_concurrent`. 0 means no such limit.
+    pub max_concurrent_per_ip: usize,
     /// Maximum size of a request body, in bytes.
     pub max_body_bytes: u64,
     /// Overall time limit for a request, including streaming the response.
@@ -96,6 +104,9 @@ pub struct GitBackendLimits {
 impl GitBackendLimits {
     /// Default for [`Self::max_concurrent`].
     pub const DEFAULT_MAX_CONCURRENT: usize = 16;
+    /// Default for [`Self::max_concurrent_per_ip`]: half of
+    /// [`Self::DEFAULT_MAX_CONCURRENT`].
+    pub const DEFAULT_MAX_CONCURRENT_PER_IP: usize = 8;
     /// Default for [`Self::max_body_bytes`]: 10 MiB. Request bodies are
     /// `upload-pack` negotiations (pushes are disabled), which are small.
     pub const DEFAULT_MAX_BODY_BYTES: u64 = 10 * 1024 * 1024;
@@ -108,6 +119,7 @@ impl Default for GitBackendLimits {
     fn default() -> Self {
         Self {
             max_concurrent: Self::DEFAULT_MAX_CONCURRENT,
+            max_concurrent_per_ip: Self::DEFAULT_MAX_CONCURRENT_PER_IP,
             max_body_bytes: Self::DEFAULT_MAX_BODY_BYTES,
             timeout: Self::DEFAULT_TIMEOUT,
         }
@@ -139,6 +151,8 @@ pub(crate) struct GitBackend {
     limits: GitBackendLimits,
     /// One permit per allowed concurrent `git http-backend` process.
     permits: Arc<Semaphore>,
+    /// Processes per client address.
+    per_ip: Arc<IpLimiter>,
     /// PIDs of spawned children, so tests can check they were reaped.
     #[cfg(test)]
     spawned: std::sync::Mutex<Vec<u32>>,
@@ -147,10 +161,12 @@ pub(crate) struct GitBackend {
 impl GitBackend {
     pub(crate) fn new(root: PathBuf, limits: GitBackendLimits) -> Self {
         let permits = Arc::new(Semaphore::new(limits.max_concurrent));
+        let per_ip = IpLimiter::new(limits.max_concurrent_per_ip);
         Self {
             root,
             limits,
             permits,
+            per_ip,
             #[cfg(test)]
             spawned: Default::default(),
         }
@@ -182,16 +198,19 @@ impl GitBackend {
             return Ok(payload_too_large(max_body));
         }
 
+        let ip_slot = match request.remote {
+            Some(remote) => match self.per_ip.try_acquire(remote.ip()) {
+                Some(slot) => Some(slot),
+                None => {
+                    return Ok(busy(
+                        "too many concurrent git requests from this address, retry later\n",
+                    ))
+                }
+            },
+            None => None,
+        };
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
-            let mut resp = plain_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many concurrent git requests, retry later\n".to_string(),
-            );
-            resp.headers_mut().insert(
-                http::header::RETRY_AFTER,
-                http::HeaderValue::from(RETRY_AFTER_SECS),
-            );
-            return Ok(resp);
+            return Ok(busy("too many concurrent git requests, retry later\n"));
         };
 
         let mut child = self.spawn(&request)?;
@@ -279,6 +298,7 @@ impl GitBackend {
             sender,
             aborted: aborted.clone(),
             _permit: permit,
+            _ip_slot: ip_slot,
         }));
 
         let mut resp = warp::reply::stream(response_body(receiver, aborted)).into_response();
@@ -442,6 +462,8 @@ struct PumpState<R> {
     aborted: Arc<AtomicBool>,
     /// Held until the child has been reaped.
     _permit: OwnedSemaphorePermit,
+    /// The client address' share of the permits, held just as long.
+    _ip_slot: Option<IpSlot>,
 }
 
 /// Forward the CGI output to the response body until it ends, the client
@@ -677,6 +699,16 @@ fn plain_response(status: StatusCode, body: String) -> warp::reply::Response {
     warp::reply::with_status(body, status).into_response()
 }
 
+/// `503` with `Retry-After`: no `git http-backend` slot is free.
+fn busy(message: &str) -> warp::reply::Response {
+    let mut resp = plain_response(StatusCode::SERVICE_UNAVAILABLE, message.to_string());
+    resp.headers_mut().insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from(RETRY_AFTER_SECS),
+    );
+    resp
+}
+
 fn payload_too_large(max_body: u64) -> warp::reply::Response {
     plain_response(
         StatusCode::PAYLOAD_TOO_LARGE,
@@ -803,6 +835,7 @@ mod tests {
     fn limits(max_concurrent: usize, max_body_bytes: u64, timeout: Duration) -> GitBackendLimits {
         GitBackendLimits {
             max_concurrent,
+            max_concurrent_per_ip: 0,
             max_body_bytes,
             timeout,
         }
@@ -964,6 +997,69 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
         assert_eq!(backend.permits.available_permits(), 1);
         assert_all_reaped(&backend).await;
+    }
+
+    /// An address at its cap gets 503 while other addresses are still
+    /// served, and its slot is free again after its request finished.
+    #[tokio::test]
+    async fn concurrency_limit_per_ip_leaves_slots_for_others() {
+        fn from(ip: &str) -> GitRequest {
+            GitRequest {
+                remote: Some(SocketAddr::new(ip.parse().unwrap(), 12345)),
+                ..upload_pack_post(None)
+            }
+        }
+
+        let repo = index_repo().await;
+        let backend = Arc::new(GitBackend::new(
+            repo.path().to_path_buf(),
+            GitBackendLimits {
+                max_concurrent_per_ip: 1,
+                ..limits(3, 1024, Duration::from_secs(5))
+            },
+        ));
+        let stalled = {
+            let backend = backend.clone();
+            tokio::spawn(async move { backend.handle(from("192.0.2.1"), stalled_body()).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.permits.available_permits() != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stalled request never took a slot");
+
+        let resp = backend
+            .handle(from("192.0.2.1"), stalled_body())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()["retry-after"], "5");
+        assert_eq!(spawned(&backend).len(), 1);
+
+        let info_refs = |ip: &str| GitRequest {
+            path: "info/refs".to_string(),
+            method: http::Method::GET,
+            query: "service=git-upload-pack".to_string(),
+            content_type: None,
+            ..from(ip)
+        };
+        let empty = stream::empty::<Result<Bytes, io::Error>>;
+        let resp = backend
+            .handle(info_refs("192.0.2.2"), empty())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!stalled.is_finished());
+
+        let resp = stalled.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        let resp = backend
+            .handle(info_refs("192.0.2.1"), empty())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     /// An oversize `Content-Length` is rejected before spawning anything.
